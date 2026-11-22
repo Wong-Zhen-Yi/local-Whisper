@@ -1,0 +1,449 @@
+import ctypes
+import logging
+import os
+import sqlite3
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from logging.handlers import RotatingFileHandler
+
+from PySide6.QtCore import QMimeData, QObject, QTimer, Signal
+from PySide6.QtGui import QCursor
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+from . import windows
+from .audio import Capture, microphones
+from .storage import APP_DIR, MODELS, Store
+from .transcription import Transcriber
+from .ui import STYLES, Indicator, Window, app_icon
+
+LOG = logging.getLogger(__name__)
+
+
+class Dictation(QObject):
+    model_finished = Signal(object)
+    capture_finished = Signal(object, object)
+    transcription_finished = Signal(object)
+
+    def __init__(self, app, store):
+        super().__init__()
+        self.app = app
+        self.store = store
+        self.settings = store.load_settings()
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+        self.engine = Transcriber(store.directory / "models")
+        self.phase = "loading"
+        self.capture = None
+        self.cancelled = threading.Event()
+        self.mode = None
+        self.hold_action = None
+        self.target = None
+        self.backend = None
+        self.latest = ""
+        self.record_started = 0.0
+        self.closing = False
+        self.pending_paste = None
+        self.overlay_screen = None
+        self.source_settings = self.settings
+
+        self.window = Window()
+        self.overlay = Indicator()
+        self.timer = QTimer(self)
+        self.timer.setInterval(30)
+        self.timer.timeout.connect(self.tick)
+        self.notice_timer = QTimer(self)
+        self.notice_timer.setSingleShot(True)
+        self.notice_timer.timeout.connect(self.overlay.hide)
+        self.tray = QSystemTrayIcon(app.windowIcon(), self)
+        self.tray.setToolTip("Local Dictation")
+        self.tray_menu = QMenu(self.window)
+        self.tray_menu.addAction("Open Local Dictation", self.window.restore)
+        self.tray_copy = self.tray_menu.addAction("Copy latest transcript", lambda: self.copy(self.latest))
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Quit", app.quit)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self.open_from_tray)
+        if self.tray.isSystemTrayAvailable():
+            self.window.can_hide = True
+            self.tray.show()
+        app.setQuitOnLastWindowClosed(not self.window.can_hide)
+
+        self.window.record_requested.connect(lambda: self.shortcut("button"))
+        self.window.cancel_requested.connect(self.cancel)
+        self.window.retry_requested.connect(self.load_model)
+        self.window.copy_requested.connect(self.copy)
+        self.window.preferences_requested.connect(self.apply_settings)
+        self.window.vocabulary_requested.connect(self.save_vocabulary)
+        self.window.delete_requested.connect(self.delete_transcript)
+        self.window.clear_requested.connect(self.clear_history)
+        self.model_finished.connect(self.on_model_loaded)
+        self.capture_finished.connect(self.on_recorded)
+        self.transcription_finished.connect(self.on_transcribed)
+        self.window.load_options(self.settings, self.input_options())
+        rows = self.refresh_history()
+        self.set_latest(rows[0][2] if rows and self.settings.keep_history else "")
+
+        self.hotkeys = windows.Hotkeys(self.shortcut)
+        app.installNativeEventFilter(self.hotkeys)
+        issues = self.install_shortcuts(self.settings)
+        self.show_shortcuts()
+        if issues:
+            self.window.show_feedback(" ".join(issues), error=True, settings=True)
+        app.aboutToQuit.connect(self.shutdown)
+        self.window.show()
+        QTimer.singleShot(0, self.load_model)
+
+    def input_options(self):
+        try:
+            return microphones()
+        except Exception:
+            LOG.exception("Could not list audio inputs.")
+            return []
+
+    def open_from_tray(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.window.restore()
+
+    def show_shortcuts(self):
+        active = self.hotkeys.active_actions
+        self.window.show_shortcuts(self.settings.hold if "hold" in active else "",
+                                   self.settings.toggle if "toggle" in active else "",
+                                   "hold_ctrl_windows" in active)
+
+    def install_shortcuts(self, settings):
+        return self.hotkeys.install(settings.hold, settings.toggle, settings.ctrl_windows_hold)
+
+    def set_latest(self, text):
+        self.latest = text
+        self.window.show_latest(text)
+        self.tray_copy.setEnabled(bool(text))
+
+    def refresh_history(self):
+        try:
+            rows = self.store.transcripts()
+            self.window.show_history(rows)
+            return rows
+        except sqlite3.Error:
+            LOG.exception("Could not read local history.")
+            self.window.show_feedback("Local history could not be opened.", error=True)
+            self.window.show_history([])
+            return []
+
+    def load_model(self):
+        self.backend = None
+        self.set_phase("loading")
+        self.worker.submit(self.engine.load, self.settings.model, self.settings.device).add_done_callback(
+            self.model_finished.emit)
+
+    def on_model_loaded(self, work):
+        try:
+            self.backend = work.result()
+        except Exception:
+            LOG.exception("Local Whisper model setup failed.")
+            self.set_phase("model_error")
+        else:
+            self.set_phase("ready")
+
+    def set_phase(self, phase):
+        self.phase = phase
+        model = MODELS[self.settings.model]
+        stop_instructions = {
+            "hold": "Release the shortcut to finish. Press Esc to cancel.",
+            "toggle": "Use the same shortcut to finish. Press Esc to cancel.",
+            "button": "Click stop when you’re done speaking.",
+        }
+        title, details = {
+            "loading": ("Getting Whisper ready", "The first run for each model downloads it to this PC."),
+            "ready": ("Ready to dictate", "Put your cursor where you want the text, then use a shortcut below."),
+            "recording": ("Listening", stop_instructions.get(self.mode, "")),
+            "processing": ("Transcribing", "Whisper is turning your recording into text on this PC."),
+            "model_error": (
+                "Whisper couldn’t start",
+                "Check your connection, or try a different model or processing device in Settings.",
+            ),
+        }[phase]
+        status = f"{model} · {self.backend}" if self.backend else f"Whisper {model}"
+        self.window.show_state(phase, title, details, status)
+        self.tray.setToolTip(f"Local Dictation · {title}")
+        if phase in {"loading", "recording", "processing"}:
+            self.timer.start()
+        else:
+            self.timer.stop()
+            self.overlay.hide()
+            self.window.wave.advance(phase, 0)
+
+    def shortcut(self, mode):
+        if mode == "cancel_ctrl_windows":
+            if self.hold_action == "hold_ctrl_windows":
+                self.cancel()
+            return
+        if mode == "cancel":
+            self.cancel()
+            return
+        if self.phase == "ready":
+            if mode not in {"hold", "hold_ctrl_windows"} or self.hotkeys.hold_down(mode, self.settings.hold):
+                self.start_recording(mode)
+        elif self.phase == "recording" and (mode == "button" or mode == self.mode == "toggle"):
+            self.stop_recording()
+
+    def start_recording(self, mode):
+        self.notice_timer.stop()
+        self.overlay.hide()
+        self.hold_action = mode if mode in {"hold", "hold_ctrl_windows"} else None
+        self.mode = "hold" if self.hold_action else mode
+        candidate = windows.focus_target() if mode != "button" else None
+        self.target = candidate if candidate and candidate[2] != os.getpid() else None
+        self.overlay_screen = self.app.screenAt(QCursor.pos()) or self.app.primaryScreen()
+        self.source_settings = self.settings
+        self.cancelled = threading.Event()
+        self.record_started = time.monotonic()
+        self.hotkeys.enable_cancel()
+        self.window.show_feedback("")
+        self.set_phase("recording")
+        self.capture = Capture(self.source_settings.microphone, self.capture_finished.emit)
+
+    def stop_recording(self):
+        if self.capture is not None:
+            self.capture.stop()
+        self.set_phase("processing")
+
+    def cancel(self):
+        if self.phase not in {"recording", "processing"} or self.cancelled.is_set():
+            return
+        self.cancelled.set()
+        if self.capture is not None:
+            self.capture.stop()
+        if self.pending_paste is not None:
+            self.pending_paste = None
+            self.finish("Dictation canceled.")
+        else:
+            self.window.show_feedback("Canceling dictation…")
+
+    def tick(self):
+        if (self.phase == "recording" and self.hold_action
+                and not self.hotkeys.hold_down(self.hold_action, self.settings.hold)):
+            self.stop_recording()
+        level = self.capture.level if self.capture and self.phase == "recording" else 0
+        if self.window.isVisible():
+            self.window.wave.advance(self.phase, level)
+        if (self.phase in {"recording", "processing"} and self.mode != "button" and self.source_settings.show_indicator
+                and self.overlay_screen is not None):
+            if self.cancelled.is_set():
+                title = "Canceling…"
+            elif self.phase == "processing":
+                title = "Transcribing…"
+            else:
+                seconds = int(time.monotonic() - self.record_started)
+                title = f"Listening · {seconds // 60:02d}:{seconds % 60:02d}"
+            self.overlay.update_status(title, self.phase, level, self.overlay_screen)
+
+    def on_recorded(self, recording, error):
+        self.capture = None
+        if self.cancelled.is_set() or self.closing:
+            if recording:
+                recording.stream.close()
+            self.finish("Dictation canceled.")
+        elif error:
+            LOG.error("Microphone capture failed: %s", error)
+            self.finish(str(error), error=True)
+        elif recording.seconds < 0.28:
+            recording.stream.close()
+            self.finish("No speech captured. Try holding the shortcut a little longer.", notice="No speech captured")
+        else:
+            self.worker.submit(self.transcribe_recording, recording).add_done_callback(self.transcription_finished.emit)
+
+    def transcribe_recording(self, recording):
+        with recording.stream:
+            return self.engine.transcribe(recording, self.source_settings, self.cancelled)
+
+    def on_transcribed(self, work):
+        if self.cancelled.is_set() or self.closing:
+            self.finish("Dictation canceled.")
+            return
+        try:
+            transcript, self.backend = work.result()
+        except Exception:
+            LOG.exception("Local transcription failed.")
+            self.finish("Transcription failed. Try again, or select CPU in Settings.", error=True)
+            return
+        if not transcript:
+            self.finish("No speech detected. Check the microphone and try again.", notice="No speech detected")
+            return
+        self.pending_paste = (transcript, time.monotonic() + 0.8)
+        self.deliver()
+
+    def deliver(self):
+        if self.pending_paste is None:
+            return
+        transcript, deadline = self.pending_paste
+        eligible = self.source_settings.auto_paste and self.target is not None and windows.focus_target() == self.target
+        if eligible and windows.modifiers_down() and time.monotonic() < deadline:
+            QTimer.singleShot(30, self.deliver)
+            return
+        self.pending_paste = None
+        copied = self.copy_to_clipboard(transcript)
+        inserted = copied and eligible and windows.paste(self.target)
+        saved = True
+        self.set_latest(transcript)
+        if self.source_settings.keep_history:
+            try:
+                self.store.add_transcript(transcript)
+                self.refresh_history()
+            except sqlite3.Error:
+                LOG.exception("Could not save transcript history.")
+                saved = False
+        message = "Paste sent to the active app." if inserted else "Copied to clipboard. Press Ctrl + V to paste."
+        if not copied:
+            message = "The clipboard was busy. Use Copy next to Latest transcript to try again."
+        if not saved:
+            message += " Local history could not save this transcript."
+        notice = "" if inserted else "Copied · Ctrl + V" if copied else "Clipboard busy"
+        self.finish(message, error=not saved or not copied, notice=notice)
+
+    def finish(self, message, error=False, notice=""):
+        self.hotkeys.release("cancel")
+        self.set_phase("ready")
+        self.window.show_feedback(message, error=error)
+        if notice and self.mode != "button" and self.source_settings.show_indicator and self.overlay_screen:
+            self.overlay.update_status(notice, "ready", 0, self.overlay_screen)
+            self.notice_timer.start(1600)
+
+    def copy(self, text):
+        if text:
+            copied = self.copy_to_clipboard(text)
+            self.window.show_feedback("Copied to clipboard." if copied else "The clipboard was busy. Try again.",
+                                      error=not copied)
+
+    def copy_to_clipboard(self, text):
+        clipboard = self.app.clipboard()
+        data = QMimeData()
+        data.setText(text)
+        data.setData('application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"', b"\0")
+        clipboard.setMimeData(data)
+        return clipboard.ownsClipboard() and clipboard.text() == text
+
+    def apply_settings(self, values):
+        if self.phase not in {"ready", "model_error"}:
+            return
+        updated = replace(self.settings, **values)
+        if updated.hold and updated.hold == updated.toggle:
+            self.window.show_feedback("Choose different shortcuts for hold to talk and hands-free.", True, True)
+            return
+        previous = self.settings
+        hotkeys_changed = any(getattr(updated, key) != getattr(previous, key)
+                              for key in ("hold", "toggle", "ctrl_windows_hold"))
+        if hotkeys_changed:
+            issues = self.install_shortcuts(updated)
+            if issues:
+                self.install_shortcuts(previous)
+                self.show_shortcuts()
+                self.window.show_feedback(" ".join(issues), True, True)
+                return
+        try:
+            self.store.save_settings(updated)
+        except OSError:
+            LOG.exception("Could not save preferences.")
+            if hotkeys_changed:
+                self.install_shortcuts(previous)
+            self.show_shortcuts()
+            self.window.show_feedback("Settings could not be saved.", True, True)
+            return
+        self.settings = updated
+        self.show_shortcuts()
+        self.window.show_feedback("Settings saved.", settings=True)
+        if (previous.model, previous.device) != (updated.model, updated.device) or self.phase == "model_error":
+            self.load_model()
+
+    def save_vocabulary(self, vocabulary):
+        updated = replace(self.settings, vocabulary=vocabulary)
+        try:
+            self.store.save_settings(updated)
+        except OSError:
+            LOG.exception("Could not save the dictionary.")
+            self.window.dictionary_status.setText("Dictionary could not be saved.")
+            return
+        self.settings = updated
+        self.window.dictionary_status.setText("Dictionary saved.")
+
+    def delete_transcript(self, transcript_id):
+        try:
+            self.store.delete_transcript(transcript_id)
+            rows = self.refresh_history()
+            self.set_latest(rows[0][2] if rows else "")
+        except sqlite3.Error:
+            LOG.exception("Could not delete the transcript.")
+            QMessageBox.warning(self.window, "History", "Couldn’t delete the selected transcript.")
+
+    def clear_history(self):
+        answer = QMessageBox.question(self.window, "Clear history?", "Delete all saved transcripts from this PC?",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            try:
+                self.store.clear_history()
+                self.refresh_history()
+                self.set_latest("")
+            except sqlite3.Error:
+                LOG.exception("Could not clear history.")
+                QMessageBox.warning(self.window, "History", "Couldn’t clear local history.")
+
+    def shutdown(self):
+        self.closing = True
+        self.cancelled.set()
+        self.timer.stop()
+        self.notice_timer.stop()
+        self.overlay.hide()
+        if self.capture is not None:
+            self.capture.stop()
+        self.app.removeNativeEventFilter(self.hotkeys)
+        self.hotkeys.close()
+        self.tray.hide()
+        self.worker.shutdown(wait=False, cancel_futures=True)
+
+
+def main():
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalDictation.Windows")
+    app = QApplication(sys.argv)
+    app.setApplicationName("Local Dictation")
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLES)
+    app.setWindowIcon(app_icon())
+
+    instance = QLocalSocket()
+    name = f"LocalDictation-{os.environ.get('USERNAME', 'Windows')}"
+    instance.connectToServer(name)
+    if instance.waitForConnected(250):
+        instance.disconnectFromServer()
+        return 0
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(name):
+        QMessageBox.warning(None, "Local Dictation", "The existing Local Dictation session could not be opened.")
+        return 1
+
+    try:
+        store = Store()
+        handler = RotatingFileHandler(APP_DIR / "application.log", maxBytes=250_000, backupCount=1, encoding="utf-8")
+        logging.basicConfig(level=logging.WARNING, handlers=[handler], format="%(asctime)s %(levelname)s %(message)s")
+        controller = Dictation(app, store)
+    except Exception as error:
+        LOG.exception("Local Dictation startup failed.")
+        QMessageBox.critical(None, "Local Dictation", f"Couldn’t start the app.\n\n{error}")
+        return 1
+
+    def show_running_instance():
+        while server.hasPendingConnections():
+            connection = server.nextPendingConnection()
+            connection.disconnectFromServer()
+            connection.deleteLater()
+        controller.window.restore()
+
+    server.newConnection.connect(show_running_instance)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

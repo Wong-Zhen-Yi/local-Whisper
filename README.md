@@ -1,0 +1,29 @@
+# Local Dictation
+
+Local Dictation is a Windows voice-typing app powered by Whisper. It works offline after the one-time model download and has no account, subscription, API key, or usage quota.
+
+## Start
+
+Double-click **Start Local Dictation.cmd**. On a new PC, the launcher uses [uv](https://docs.astral.sh/uv/getting-started/installation/) to install Python and the locked dependencies. The app downloads the multilingual **Small** Whisper model on first launch, about 484 MB. Windows x64 is required. NVIDIA acceleration is installed when `nvidia-smi.exe` is available. You can also install it explicitly with `uv sync --locked --extra nvidia`.
+
+1. Open a text field in the app where you want to type.
+2. Hold **Mouse 4** (the first side button, usually Back) or **Ctrl + Windows** to speak, then release to transcribe. For hands-free dictation, press **Ctrl + F8** to start and again to finish. Press **Esc** to cancel.
+3. If you change windows before the transcript is ready, press **Ctrl + V** where you want it. Some apps, including apps running as administrator, may also require manual paste.
+
+Closing the main window keeps the shortcuts active in the system tray. Open the app again from its tray icon or launcher. To stop it, choose **Quit** from the tray menu.
+
+Local Dictation reserves Mouse 4 while it is running, including in the tray. Choosing a keyboard shortcut in Settings restores Mouse 4’s usual Back action.
+
+## Settings
+
+- Select a microphone, preferred language, and the multilingual **Base**, **Small**, or **Turbo** model. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
+- Change either global shortcut, turn off automatic paste, or disable local transcript history. Use **History** to copy or delete saved entries.
+- In **Dictionary**, enter names and terms one per line. Use `open eye => OpenAI` to replace a phrase. Settings also offers light filler removal and optional spoken line breaks in English.
+
+## Local storage
+
+Models, settings, and optional transcript history live under `%LOCALAPPDATA%\Local Dictation`. Audio is held in a temporary file that closes and is removed after transcription or cancellation. Dictation has no built-in duration limit and uses available temporary disk space. The app transcribes speech in chunks for long sessions.
+
+The app uses the Windows clipboard for insertion and leaves the latest transcript there for manual paste. It marks its clipboard entries to exclude them from Windows clipboard history and cloud sync. Text subsequently pasted into other apps is subject to those apps’ behavior. Disable **Save new transcripts in local history** to stop writing new entries. Use **Clear history** to erase entries already saved.
+
+The speech engine is [faster-whisper](https://github.com/SYSTRAN/faster-whisper).

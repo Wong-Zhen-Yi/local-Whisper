@@ -1,0 +1,20 @@
+[project]
+name = "local-dictation"
+version = "1.0.0"
+description = "Private, system-wide Whisper dictation for Windows"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "faster-whisper==1.2.1",
+    "pyside6-essentials>=6.8,<7",
+    "sounddevice>=0.5,<0.6",
+]
+
+[project.optional-dependencies]
+nvidia = [
+    "nvidia-cublas-cu12>=12.8,<13",
+    "nvidia-cudnn-cu12>=9.8,<10",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
