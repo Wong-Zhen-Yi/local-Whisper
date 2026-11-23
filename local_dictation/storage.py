@@ -25,6 +25,7 @@ class Settings:
     spoken_breaks: bool = False
     show_indicator: bool = True
     vocabulary: str = ""
+    noise_reduction: bool = True
 
 
 class Store:

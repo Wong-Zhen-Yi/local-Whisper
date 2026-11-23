@@ -9,6 +9,7 @@ import numpy as np
 from .formatting import dictionary_entries, format_transcript
 
 LOG = logging.getLogger(__name__)
+SAMPLE_RATE = 16_000
 
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
@@ -59,7 +60,7 @@ class Transcriber:
                 if self._cuda_available():
                     self.model = WhisperModel(str(model_path), device="cuda", compute_type="float16",
                                               local_files_only=True)
-                    segments, _ = self.model.transcribe(np.zeros(16000, np.float32), language="en",
+                    segments, _ = self.model.transcribe(np.zeros(SAMPLE_RATE, np.float32), language="en",
                                                         beam_size=1, max_new_tokens=2, without_timestamps=True)
                     tuple(segments)
                     self.device = "NVIDIA GPU"
@@ -103,6 +104,8 @@ class Transcriber:
         for samples in audio_chunks(recording):
             if canceled.is_set():
                 return "", self.device
+            if settings.noise_reduction:
+                samples = reduce_noise(samples)
 
             try:
                 words = recognize(samples)
@@ -120,6 +123,31 @@ class Transcriber:
         if canceled.is_set():
             return "", self.device
         return format_transcript(" ".join(chunks), settings), self.device
+
+
+def reduce_noise(samples):
+    # afftdn delays the audio by 25 ms. Pad the end so the final samples can clear the filter.
+    delay = SAMPLE_RATE // 40
+    padded = np.pad(samples, (0, delay))
+    frame = av.AudioFrame.from_ndarray(padded.reshape(1, -1), format="fltp", layout="mono")
+    frame.sample_rate = SAMPLE_RATE
+
+    graph = av.filter.Graph()
+    source = graph.add_abuffer(sample_rate=SAMPLE_RATE, format="fltp", layout="mono")
+    denoiser = graph.add("afftdn", "nr=10:nf=-40:gs=3")
+    sink = graph.add("abuffersink")
+    graph.link_nodes(source, denoiser, sink)
+    graph.configure()
+    graph.push(frame)
+    graph.push(None)
+
+    filtered = []
+    while True:
+        try:
+            filtered.append(graph.pull().to_ndarray().ravel())
+        except av.error.EOFError:
+            break
+    return np.concatenate(filtered)[delay:]
 
 
 def audio_chunks(recording):
@@ -142,8 +170,8 @@ def audio_chunks(recording):
             samples = samples[:split]
 
         frames_available -= len(samples)
-        if rate != 16000:
-            resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+        if rate != SAMPLE_RATE:
+            resampler = av.AudioResampler(format="fltp", layout="mono", rate=SAMPLE_RATE)
             frame = av.AudioFrame.from_ndarray(samples.reshape(1, -1), format="s16", layout="mono")
             frame.sample_rate = rate
             frames = [*resampler.resample(frame), *resampler.resample(None)]

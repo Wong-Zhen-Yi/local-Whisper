@@ -436,6 +436,8 @@ class Window(QMainWindow):
         audio, content = panel()
         content.addWidget(label("Audio and Whisper", "heading"))
         self._combo(content, "microphone", "Microphone", [("", "Windows default input")])
+        self.configuration["noise_reduction"] = QCheckBox("Reduce background noise")
+        content.addWidget(self.configuration["noise_reduction"])
         self._combo(content, "model", "Whisper model", [(key, name) for key, name in MODELS.items()])
         self._combo(content, "device", "Processing device", [("auto", "Automatic (NVIDIA if available)"), ("cpu", "CPU")])
         content.addWidget(label("Dictation language is set to English.", "secondary"))
