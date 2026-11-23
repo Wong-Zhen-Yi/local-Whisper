@@ -16,7 +16,7 @@ Local Dictation reserves Mouse 4 while it is running, including in the tray. Cho
 
 ## Settings
 
-- Select a microphone, preferred language, and the multilingual **Base**, **Small**, or **Turbo** model. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
+- Dictation uses English. Select a microphone and the **Base**, **Small**, or **Turbo** model. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
 - Change either global shortcut, turn off automatic paste, or disable local transcript history. Use **History** to copy or delete saved entries.
 - In **Dictionary**, enter names and terms one per line. Use `open eye => OpenAI` to replace a phrase. Settings also offers light filler removal and optional spoken line breaks in English.
 

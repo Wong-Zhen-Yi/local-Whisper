@@ -83,14 +83,13 @@ class Transcriber:
         from faster_whisper.vad import VadOptions
 
         self.load(settings.model, settings.device)
-        language = settings.language or None
         terms = dict.fromkeys(correct for _, correct in dictionary_entries(settings.vocabulary))
         hotwords = ", ".join(terms)[:500] or None
         vad = VadOptions(min_silence_duration_ms=550, speech_pad_ms=350)
 
-        def recognize(samples, language):
-            segments, info = self.model.transcribe(
-                samples, language=language, beam_size=3, hotwords=hotwords, vad_filter=True,
+        def recognize(samples):
+            segments, _ = self.model.transcribe(
+                samples, language="en", beam_size=3, hotwords=hotwords, vad_filter=True,
                 vad_parameters=vad, condition_on_previous_text=False,
             )
             words = []
@@ -98,7 +97,7 @@ class Transcriber:
                 if canceled.is_set():
                     break
                 words.append(segment.text.strip())
-            return " ".join(words), info.language
+            return " ".join(words)
 
         chunks = []
         for samples in audio_chunks(recording):
@@ -106,7 +105,7 @@ class Transcriber:
                 return "", self.device
 
             try:
-                words, detected = recognize(samples, language)
+                words = recognize(samples)
             except (RuntimeError, OSError):
                 if self.device != "NVIDIA GPU":
                     raise
@@ -115,10 +114,9 @@ class Transcriber:
                 self.settings_key = None
                 self._load_cpu(self.cache / settings.model)
                 self.settings_key = (settings.model, settings.device)
-                words, detected = recognize(samples, language)
+                words = recognize(samples)
             if words:
                 chunks.append(words)
-                language = language or detected
         if canceled.is_set():
             return "", self.device
         return format_transcript(" ".join(chunks), settings), self.device

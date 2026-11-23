@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import CTRL_WINDOWS, MOUSE4
-from .storage import LANGUAGES, MODELS
+from .storage import MODELS
 from .windows import HOTKEYS
 
 STYLES = """
@@ -437,8 +437,8 @@ class Window(QMainWindow):
         content.addWidget(label("Audio and Whisper", "heading"))
         self._combo(content, "microphone", "Microphone", [("", "Windows default input")])
         self._combo(content, "model", "Whisper model", [(key, name) for key, name in MODELS.items()])
-        self._combo(content, "language", "Spoken language", LANGUAGES.items())
         self._combo(content, "device", "Processing device", [("auto", "Automatic (NVIDIA if available)"), ("cpu", "CPU")])
+        content.addWidget(label("Dictation language is set to English.", "secondary"))
         content.addWidget(label("Each model needs a one-time download.", "secondary"))
         layout.addWidget(audio)
 

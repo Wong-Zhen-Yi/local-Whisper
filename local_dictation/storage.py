@@ -9,15 +9,11 @@ from . import DEFAULT_TOGGLE, MOUSE4
 
 APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "Local Dictation"
 MODELS = {"base": "Base", "small": "Small", "turbo": "Turbo"}
-LANGUAGES = {"": "Auto-detect", "en": "English", "zh": "Chinese", "ms": "Malay", "ta": "Tamil",
-             "ja": "Japanese", "ko": "Korean", "es": "Spanish", "fr": "French", "de": "German",
-             "id": "Indonesian", "hi": "Hindi", "vi": "Vietnamese", "th": "Thai", "pt": "Portuguese"}
 
 
 @dataclass
 class Settings:
     model: str = "small"
-    language: str = ""
     device: str = "auto"
     microphone: str = ""
     hold: str = MOUSE4
@@ -49,8 +45,6 @@ class Store:
                     setattr(result, field.name, value)
         if result.model not in MODELS:
             result.model = "small"
-        if result.language not in LANGUAGES:
-            result.language = ""
         if result.device not in {"auto", "cpu"}:
             result.device = "auto"
         if result.hold.count("+") > 1:
