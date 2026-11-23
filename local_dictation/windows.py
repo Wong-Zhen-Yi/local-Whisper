@@ -38,6 +38,10 @@ user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+user32.GetKeyboardLayout.restype = wintypes.HKL
+user32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.HKL]
+user32.MapVirtualKeyExW.restype = wintypes.UINT
 
 
 class MouseHookData(ctypes.Structure):
@@ -278,14 +282,23 @@ class Input(ctypes.Structure):
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
 
+MAPVK_VK_TO_VSC = 0
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+
 
 def paste(target):
     if target is None or focus_target() != target or modifiers_down():
         return False
-    events = (Input * 4)(
-        Input(type=1, keyboard=KeyboardInput(0x11, 0, 0, 0, 0)),
-        Input(type=1, keyboard=KeyboardInput(0x56, 0, 0, 0, 0)),
-        Input(type=1, keyboard=KeyboardInput(0x56, 0, 2, 0, 0)),
-        Input(type=1, keyboard=KeyboardInput(0x11, 0, 2, 0, 0)),
-    )
-    return user32.SendInput(len(events), events, ctypes.sizeof(Input)) == len(events)
+
+    thread = user32.GetWindowThreadProcessId(target[0], None)
+    layout = user32.GetKeyboardLayout(thread)
+    # Chromium needs scan codes to expose physical keys to Chrome Remote Desktop.
+    events = []
+    for key, flags in ((0xA2, 0), (0x56, 0), (0x56, KEYEVENTF_KEYUP), (0xA2, KEYEVENTF_KEYUP)):
+        scan = user32.MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout)
+        if scan:
+            flags |= KEYEVENTF_SCANCODE
+        events.append(Input(type=1, keyboard=KeyboardInput(key, scan, flags, 0, 0)))
+    inputs = (Input * len(events))(*events)
+    return user32.SendInput(len(inputs), inputs, ctypes.sizeof(Input)) == len(inputs)
