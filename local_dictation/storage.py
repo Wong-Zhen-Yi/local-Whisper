@@ -20,6 +20,7 @@ class Settings:
     toggle: str = DEFAULT_TOGGLE
     ctrl_windows_hold: bool = True
     auto_paste: bool = True
+    remote_typing: bool = False
     keep_history: bool = True
     clean_fillers: bool = True
     spoken_breaks: bool = False

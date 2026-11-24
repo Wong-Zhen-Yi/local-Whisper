@@ -19,12 +19,17 @@ Local Dictation reserves Mouse 4 while it is running, including in the tray. Cho
 - Dictation uses English. Select a microphone and the **Base**, **Small**, or **Turbo** model. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
 - **Reduce background noise** is on by default. It runs locally before transcription and helps with steady sounds like fan noise and microphone hiss.
 - Change either global shortcut, turn off automatic paste, or disable local transcript history. Use **History** to copy or delete saved entries.
+- For **Chrome Remote Desktop**, enable **Type with keyboard instead of paste** in Settings and keep automatic paste enabled. This sends the new transcript as physical keystrokes, bypassing the remote clipboard so an old transcript cannot be pasted. Keep the remote text field focused until typing finishes; press **Esc** to stop. Both PCs need matching keyboard layouts. Characters unavailable on the local keyboard layout leave the transcript ready to copy instead. Line breaks use **Shift + Enter** to avoid submitting chat forms.
 - In **Dictionary**, enter names and terms one per line. Use `open eye => OpenAI` to replace a phrase. Settings also offers light filler removal and optional spoken line breaks in English.
 
 ## Local storage
 
 Models, settings, and optional transcript history live under `%LOCALAPPDATA%\Local Dictation`. Audio is held in a temporary file that closes and is removed after transcription or cancellation. Dictation has no built-in duration limit and uses available temporary disk space. The app transcribes speech in chunks for long sessions.
 
-The app uses the Windows clipboard for insertion and leaves the latest transcript there for manual paste. It marks its clipboard entries to exclude them from Windows clipboard history and cloud sync. Text subsequently pasted into other apps is subject to those apps’ behavior. Disable **Save new transcripts in local history** to stop writing new entries. Use **Clear history** to erase entries already saved.
+The app leaves the latest transcript on the Windows clipboard for manual paste. By default, automatic insertion also uses the clipboard; remote typing sends keystrokes instead. Clipboard entries are marked to exclude them from Windows clipboard history and cloud sync. Text subsequently pasted into other apps is subject to those apps’ behavior. Disable **Save new transcripts in local history** to stop writing new entries. Use **Clear history** to erase entries already saved.
+
+## Development checks
+
+Run `uv run --locked python -m compileall -q local_dictation` for syntax and `uv run --locked python -m unittest discover -s tests` for keyboard delivery regression tests on Windows.
 
 The speech engine is [faster-whisper](https://github.com/SYSTRAN/faster-whisper).

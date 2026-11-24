@@ -457,6 +457,7 @@ class Window(QMainWindow):
         content.addWidget(label("Transcripts", "heading"))
         for key, name in (
             ("auto_paste", "Paste automatically into the app I started in"),
+            ("remote_typing", "Type with keyboard instead of paste (Chrome Remote Desktop)"),
             ("keep_history", "Save new transcripts in local history"),
             ("clean_fillers", "Remove ‘um’ and ‘uh’"),
             ("spoken_breaks", "Turn ‘new line’ and ‘new paragraph’ into line breaks"),
@@ -465,6 +466,8 @@ class Window(QMainWindow):
             checkbox = QCheckBox(name)
             self.configuration[key] = checkbox
             content.addWidget(checkbox)
+        content.addWidget(label("Remote typing needs matching keyboard layouts on both PCs. "
+                                "Line breaks use Shift + Enter. Press Esc to stop typing.", "secondary", True))
         layout.addWidget(text)
         self.settings_status = label(style="feedback", wrap=True)
         self.settings_footer.addWidget(self.settings_status, 1)

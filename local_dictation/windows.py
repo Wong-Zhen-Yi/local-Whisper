@@ -2,7 +2,7 @@ import ctypes
 from ctypes import wintypes
 from typing import ClassVar
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QTimer
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QTimer
 
 from . import CTRL_WINDOWS, DEFAULT_TOGGLE, MOUSE4
 
@@ -42,6 +42,13 @@ user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
 user32.GetKeyboardLayout.restype = wintypes.HKL
 user32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.HKL]
 user32.MapVirtualKeyExW.restype = wintypes.UINT
+user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, wintypes.HKL]
+user32.VkKeyScanExW.restype = ctypes.c_short
+user32.GetKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+user32.ToUnicodeEx.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_ubyte),
+                              wintypes.LPWSTR, ctypes.c_int, wintypes.UINT, wintypes.HKL]
+user32.ToUnicodeEx.restype = ctypes.c_int
 
 
 class MouseHookData(ctypes.Structure):
@@ -287,6 +294,35 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 
 
+def keyboard_input(key, flags, layout):
+    scan = user32.MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout)
+    if scan:
+        flags |= KEYEVENTF_SCANCODE
+    return Input(type=1, keyboard=KeyboardInput(key, scan, flags, 0, 0))
+
+
+def send_keyboard_inputs(events):
+    inputs = (Input * len(events))(*events)
+    sent = user32.SendInput(len(inputs), inputs, ctypes.sizeof(Input))
+    if sent == len(inputs):
+        return True
+    # A partial SendInput must not leave one of our keys held down.
+    held = {}
+    for event in events[:sent]:
+        key = event.keyboard
+        if key.flags & KEYEVENTF_KEYUP:
+            held.pop(key.virtual_key, None)
+        else:
+            held[key.virtual_key] = key
+    releases = [Input(type=1, keyboard=KeyboardInput(
+        key.virtual_key, key.scan_code, key.flags | KEYEVENTF_KEYUP, 0, 0,
+    )) for key in reversed(list(held.values()))]
+    if releases:
+        cleanup = (Input * len(releases))(*releases)
+        user32.SendInput(len(cleanup), cleanup, ctypes.sizeof(Input))
+    return False
+
+
 def paste(target):
     if target is None or focus_target() != target or modifiers_down():
         return False
@@ -294,11 +330,91 @@ def paste(target):
     thread = user32.GetWindowThreadProcessId(target[0], None)
     layout = user32.GetKeyboardLayout(thread)
     # Chromium needs scan codes to expose physical keys to Chrome Remote Desktop.
-    events = []
-    for key, flags in ((0xA2, 0), (0x56, 0), (0x56, KEYEVENTF_KEYUP), (0xA2, KEYEVENTF_KEYUP)):
-        scan = user32.MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout)
-        if scan:
-            flags |= KEYEVENTF_SCANCODE
-        events.append(Input(type=1, keyboard=KeyboardInput(key, scan, flags, 0, 0)))
-    inputs = (Input * len(events))(*events)
-    return user32.SendInput(len(inputs), inputs, ctypes.sizeof(Input)) == len(inputs)
+    events = [keyboard_input(key, flags, layout) for key, flags in (
+        (0xA2, 0), (0x56, 0), (0x56, KEYEVENTF_KEYUP), (0xA2, KEYEVENTF_KEYUP),
+    )]
+    return send_keyboard_inputs(events)
+
+
+class TextTyper(QObject):
+    """Send physical keys through remote clients without using their clipboard."""
+
+    def __init__(self, finished, parent=None):
+        super().__init__(parent)
+        self.finished = finished
+        self.timer = QTimer(self)
+        self.timer.setInterval(10)
+        self.timer.timeout.connect(self.step)
+        self.events = []
+        self.position = 0
+
+    def start(self, target, text):
+        self.stop()
+        self.target = target
+        if target is None or focus_target() != target:
+            self.finished("focus")
+            return
+        thread = user32.GetWindowThreadProcessId(target[0], None)
+        self.layout = user32.GetKeyboardLayout(thread)
+        self.caps_lock = bool(user32.GetKeyState(0x14) & 1)
+        # Preflight the whole transcript. Never silently substitute characters or
+        # fall back to Ctrl+V, which could paste the remote clipboard's old text.
+        for character in text.replace("\r\n", "\n").replace("\r", "\n"):
+            if character == "\n":
+                key, shifted = 0x0D, True  # Shift+Enter avoids submitting chat forms.
+            else:
+                if not character.isprintable():
+                    self.complete("unsupported")
+                    return
+                mapping = user32.VkKeyScanExW(character, self.layout) if ord(character) <= 0xFFFF else -1
+                if mapping == -1 or mapping >> 8 & ~1:
+                    self.complete("unsupported")
+                    return
+                key, shifted = mapping & 0xFF, bool(mapping & 0x100)
+                if character.isascii() and character.isalpha() and self.caps_lock:
+                    shifted = not shifted
+                state = (ctypes.c_ubyte * 256)()
+                state[0x10] = 0x80 if shifted else 0
+                state[0x14] = int(self.caps_lock)
+                translated = ctypes.create_unicode_buffer(8)
+                scan = user32.MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, self.layout)
+                # Flag 4 leaves the keyboard's dead-key state untouched (Windows 10+).
+                count = user32.ToUnicodeEx(key, scan, state, translated, len(translated), 4, self.layout)
+                if count != 1 or translated.value != character:
+                    self.complete("unsupported")
+                    return
+            keys = [(0xA0, 0)] if shifted else []
+            keys += [(key, 0), (key, KEYEVENTF_KEYUP)]
+            if shifted:
+                keys.append((0xA0, KEYEVENTF_KEYUP))
+            self.events.append([keyboard_input(key, flags, self.layout) for key, flags in keys])
+        self.timer.start()
+
+    def step(self):
+        if self.position == len(self.events):
+            self.complete("")
+            return
+        if focus_target() != self.target:
+            self.complete("focus")
+            return
+        if modifiers_down():
+            self.complete("modifiers")
+            return
+        thread = user32.GetWindowThreadProcessId(self.target[0], None)
+        if (user32.GetKeyboardLayout(thread) != self.layout
+                or bool(user32.GetKeyState(0x14) & 1) != self.caps_lock):
+            self.complete("layout")
+            return
+        if not send_keyboard_inputs(self.events[self.position]):
+            self.complete("input")
+            return
+        self.position += 1
+
+    def stop(self):
+        self.timer.stop()
+        self.events = []
+        self.position = 0
+
+    def complete(self, error):
+        self.stop()
+        self.finished(error)

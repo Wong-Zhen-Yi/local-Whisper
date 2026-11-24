@@ -46,6 +46,8 @@ class Dictation(QObject):
         self.record_started = 0.0
         self.closing = False
         self.pending_paste = None
+        self.typing_delivery = None
+        self.typer = windows.TextTyper(self.on_typed, self)
         self.overlay_screen = None
         self.source_settings = self.settings
 
@@ -219,6 +221,9 @@ class Dictation(QObject):
         if self.pending_paste is not None:
             self.pending_paste = None
             self.finish("Dictation canceled.")
+        elif self.typing_delivery is not None:
+            self.typer.stop()
+            self.on_typed("canceled")
         else:
             self.window.show_feedback("Canceling dictation…")
 
@@ -234,7 +239,7 @@ class Dictation(QObject):
             if self.cancelled.is_set():
                 title = "Canceling…"
             elif self.phase == "processing":
-                title = "Transcribing…"
+                title = "Typing…" if self.typing_delivery is not None else "Transcribing…"
             else:
                 seconds = int(time.monotonic() - self.record_started)
                 title = f"Listening · {seconds // 60:02d}:{seconds % 60:02d}"
@@ -285,7 +290,23 @@ class Dictation(QObject):
             return
         self.pending_paste = None
         copied = self.copy_to_clipboard(transcript)
+        if eligible and self.source_settings.remote_typing:
+            self.typing_delivery = (transcript, copied)
+            self.window.show_state("processing", "Typing transcript", "Keep the text field focused. Press Esc to stop.",
+                                   f"{MODELS[self.settings.model]} · {self.backend}")
+            self.typer.start(self.target, transcript)
+            return
         inserted = copied and eligible and windows.paste(self.target)
+        self.complete_delivery(transcript, copied, inserted)
+
+    def on_typed(self, error):
+        if self.typing_delivery is None:
+            return
+        transcript, copied = self.typing_delivery
+        self.typing_delivery = None
+        self.complete_delivery(transcript, copied, not error, error)
+
+    def complete_delivery(self, transcript, copied, inserted, typing_error=""):
         saved = True
         self.set_latest(transcript)
         if self.source_settings.keep_history:
@@ -295,13 +316,27 @@ class Dictation(QObject):
             except sqlite3.Error:
                 LOG.exception("Could not save transcript history.")
                 saved = False
-        message = "Paste sent to the active app." if inserted else "Copied to clipboard. Press Ctrl + V to paste."
+        typed = self.source_settings.remote_typing
+        message = ("Text sent as keyboard input." if typed else "Paste sent to the active app.") if inserted else (
+            "Copied to clipboard. Press Ctrl + V to paste.")
         if not copied:
-            message = "The clipboard was busy. Use Copy next to Latest transcript to try again."
+            message = (message + " The clipboard was busy." if inserted else
+                       "The clipboard was busy. Use Copy next to Latest transcript to try again.")
+        if typing_error:
+            message = {
+                "unsupported": "This transcript contains characters that cannot be typed with the current keyboard layout.",
+                "focus": "Typing stopped because the focused app changed.",
+                "modifiers": "Typing stopped because a modifier key was pressed.",
+                "layout": "Typing stopped because the keyboard layout or Caps Lock changed.",
+                "input": "Windows could not send all keyboard input.",
+                "canceled": "Typing canceled.",
+            }[typing_error] + " The full transcript is available in Latest transcript."
+            if typing_error != "unsupported":
+                message += " Some text may already have been inserted; check before trying again."
         if not saved:
             message += " Local history could not save this transcript."
-        notice = "" if inserted else "Copied · Ctrl + V" if copied else "Clipboard busy"
-        self.finish(message, error=not saved or not copied, notice=notice)
+        notice = "Typing stopped" if typing_error else "" if inserted else "Copied · Ctrl + V" if copied else "Clipboard busy"
+        self.finish(message, error=bool(typing_error) or not saved or not copied, notice=notice)
 
     def finish(self, message, error=False, notice=""):
         self.hotkeys.release("cancel")
@@ -395,6 +430,8 @@ class Dictation(QObject):
         self.cancelled.set()
         self.timer.stop()
         self.notice_timer.stop()
+        self.typer.stop()
+        self.typing_delivery = None
         self.overlay.hide()
         if self.capture is not None:
             self.capture.stop()
