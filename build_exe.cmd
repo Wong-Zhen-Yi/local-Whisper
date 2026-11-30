@@ -6,9 +6,16 @@ where.exe nvidia-smi.exe >nul 2>&1
 if errorlevel 1 (set EXTRA=) else (set EXTRA=--extra nvidia)
 uv sync --locked %EXTRA% || exit /b 1
 set PYTHONPATH=%CD%
+
+rem A running session locks the exe's files. Close it first (refused mid-dictation), then start the new build.
+set RELAUNCH=
+uv run --locked python -m local_dictation --quit
+if errorlevel 2 (set RELAUNCH=1) else if errorlevel 1 exit /b 1
+
 if not exist build mkdir build
 uv run --locked --with pyinstaller python packaging\make_icon.py build\whisper_flow.ico
-uv run --locked --with pyinstaller pyinstaller --noconfirm --clean --distpath dist --workpath build packaging\whisper_flow.spec || exit /b 1
-rem The exe needs its _internal folder beside it, so the repository root gets a shortcut instead of a copy.
-powershell -NoProfile -Command "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%CD%\Whisper flow.lnk'); $s.TargetPath = '%CD%\dist\Whisper flow\Whisper flow.exe'; $s.WorkingDirectory = '%CD%\dist\Whisper flow'; $s.Save()"
-echo Built "dist\Whisper flow\Whisper flow.exe" with shortcut "Whisper flow.lnk"
+uv run --locked --with pyinstaller pyinstaller --noconfirm --clean --distpath dist --workpath build packaging\whisper_flow.spec
+set BUILD_ERROR=%ERRORLEVEL%
+if defined RELAUNCH if exist "dist\Whisper flow\Whisper flow.exe" start "" "dist\Whisper flow\Whisper flow.exe"
+if not "%BUILD_ERROR%"=="0" exit /b %BUILD_ERROR%
+echo Built "dist\Whisper flow\Whisper flow.exe"

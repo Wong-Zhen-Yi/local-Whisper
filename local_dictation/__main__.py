@@ -477,22 +477,79 @@ def readable_size(size):
 
 
 def code_version():
-    """Fingerprint the app code and locked dependencies so a newer launch can replace an older session."""
+    """Identify this build as b"<modified time ns>:<fingerprint>" so launches can tell which code is newer.
+
+    The exe and the source launcher both share one session. Only a launch with newer code replaces the running
+    one; an older build (a stale shortcut or the source launcher left behind after a rebuild) just shows it.
+    """
     digest = hashlib.sha256()
     if getattr(sys, "frozen", False):
         # A packaged build has no source files; a rebuilt executable gets a new size or timestamp.
         executable = Path(sys.executable).resolve()
         stat = executable.stat()
         digest.update(f"{executable}|{stat.st_size}|{stat.st_mtime_ns}".encode())
-        return digest.hexdigest()[:16].encode()
+        return f"{stat.st_mtime_ns}:{digest.hexdigest()[:16]}".encode()
     package = Path(__file__).resolve().parent
+    newest = 0
     for path in [*sorted(package.glob("*.py")), package.parent / "uv.lock"]:
         try:
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
+            newest = max(newest, path.stat().st_mtime_ns)
         except OSError:
             pass
-    return digest.hexdigest()[:16].encode()
+    return f"{newest}:{digest.hexdigest()[:16]}".encode()
+
+
+def is_newer(other, version):
+    """True when another launch's code_version() is newer than ours. Unrecognised messages count as older."""
+    try:
+        theirs, ours = int(other.split(b":", 1)[0]), int(version.split(b":", 1)[0])
+    except ValueError:
+        return False
+    return other != version and theirs > ours
+
+
+def quit_running_session(name):
+    """Close the running session (build_exe.cmd uses this before replacing the exe). Exit code 0: none was
+    running, 2: it closed, 1: it's busy or didn't close."""
+    instance = QLocalSocket()
+    instance.connectToServer(name)
+    if not instance.waitForConnected(250):
+        return 0
+    instance.write(b"quit")
+    instance.waitForBytesWritten(500)
+    reply = bytes(instance.readAll()) if instance.bytesAvailable() or instance.waitForReadyRead(1500) else b""
+    instance.disconnectFromServer()
+    if reply == b"busy":
+        print("Local Dictation is recording or transcribing. Finish the dictation, then try again.")
+        return 1
+    pid = int(reply.split(b":", 1)[1]) if reply.startswith(b"quit:") else 0
+    if pid:
+        # Wait for the process itself, so its files are unlocked before they're replaced.
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if handle:
+            finished = kernel32.WaitForSingleObject(handle, 20000) == 0
+            kernel32.CloseHandle(handle)
+            if not finished:
+                print("Local Dictation didn't close. Quit it from the tray icon, then try again.")
+                return 1
+    else:
+        # An older session that doesn't know "quit" treats it as an update and closes; wait for its listener.
+        deadline = time.monotonic() + 20
+        while True:
+            probe = QLocalSocket()
+            probe.connectToServer(name)
+            if not probe.waitForConnected(250):
+                break
+            probe.disconnectFromServer()
+            if time.monotonic() > deadline:
+                print("Local Dictation didn't close. Quit it from the tray icon, then try again.")
+                return 1
+            time.sleep(0.25)
+        time.sleep(2)
+    return 2
 
 
 def main():
@@ -505,6 +562,8 @@ def main():
 
     version = code_version()
     name = f"LocalDictation-{os.environ.get('USERNAME', 'Windows')}"
+    if "--quit" in sys.argv[1:]:
+        return quit_running_session(name)
     instance = QLocalSocket()
     instance.connectToServer(name)
     if instance.waitForConnected(250):
@@ -545,9 +604,14 @@ def main():
             ready = connection.bytesAvailable() or connection.waitForReadyRead(500)
             other = bytes(connection.readAll()) if ready else b""
             reply = b"show"
-            if other and other != version:
+            if other == b"quit" or is_newer(other, version):
                 busy = controller.phase in {"recording", "processing"} or controller.typing_delivery is not None
-                reply = b"busy" if busy else b"restart"
+                if busy:
+                    reply = b"busy"
+                elif other == b"quit":
+                    reply = f"quit:{os.getpid()}".encode()
+                else:
+                    reply = b"restart"
                 restart = restart or not busy
             connection.write(reply)
             connection.waitForBytesWritten(500)
