@@ -1,4 +1,5 @@
 import ctypes
+import os
 from ctypes import wintypes
 from typing import ClassVar
 
@@ -418,3 +419,97 @@ class TextTyper(QObject):
     def complete(self, error):
         self.stop()
         self.finished(error)
+
+
+class ProcessMemoryCounters(ctypes.Structure):
+    # PROCESS_MEMORY_COUNTERS_EX2 reports the private working set that Task Manager shows as memory.
+    _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                *((name, ctypes.c_size_t) for name in (
+                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                    "PrivateUsage", "PrivateWorkingSetSize", "SharedCommitUsage"))]
+
+
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD]
+kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+
+def process_memory():
+    """Return this process's RAM use in bytes, matching Task Manager's memory column where Windows allows."""
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return counters.PrivateWorkingSetSize or counters.WorkingSetSize
+    # Windows before 1809 only accepts the shorter structure, which ends before PrivateUsage.
+    counters.cb = ProcessMemoryCounters.PrivateUsage.offset
+    if kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return counters.WorkingSetSize
+    return None
+
+
+class PdhValue(ctypes.Structure):
+    _fields_ = [("CStatus", wintypes.DWORD), ("largeValue", ctypes.c_longlong)]
+
+
+class PdhItem(ctypes.Structure):
+    _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", PdhValue)]
+
+
+PDH_FMT_LARGE = 0x400
+PDH_MORE_DATA = 0x800007D2
+
+
+class GpuMemory:
+    """Read this process's dedicated GPU memory from the counters behind Task Manager's GPU columns."""
+
+    def __init__(self):
+        self.pdh = None
+        self.query = wintypes.HANDLE()
+        self.counter = wintypes.HANDLE()
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhAddEnglishCounterW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, ctypes.c_size_t,
+                                                  ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+            pdh.PdhGetFormattedCounterArrayW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                         ctypes.POINTER(wintypes.DWORD),
+                                                         ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+            pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+            for function in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData",
+                             "PdhGetFormattedCounterArrayW", "PdhCloseQuery"):
+                getattr(pdh, function).restype = wintypes.DWORD
+        except (OSError, AttributeError):
+            return
+        if pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query)):
+            return
+        if pdh.PdhAddEnglishCounterW(self.query, r"\GPU Process Memory(*)\Dedicated Usage", 0,
+                                     ctypes.byref(self.counter)):
+            pdh.PdhCloseQuery(self.query)
+            return
+        self.pdh = pdh
+        self.prefix = f"pid_{os.getpid()}_"
+
+    def read(self):
+        """Return dedicated GPU bytes for this process, or None when Windows has no GPU counters."""
+        if self.pdh is None or self.pdh.PdhCollectQueryData(self.query):
+            return None
+        size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+        status = self.pdh.PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_LARGE, ctypes.byref(size),
+                                                       ctypes.byref(count), None)
+        if status != PDH_MORE_DATA:
+            return 0 if status == 0 else None
+        buffer = ctypes.create_string_buffer(size.value)
+        if self.pdh.PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_LARGE, ctypes.byref(size),
+                                                 ctypes.byref(count), buffer):
+            return None
+        items = ctypes.cast(buffer, ctypes.POINTER(PdhItem))
+        return sum(items[index].FmtValue.largeValue for index in range(count.value)
+                   if items[index].szName and items[index].szName.startswith(self.prefix)
+                   and items[index].FmtValue.CStatus in (0, 1))
+
+    def close(self):
+        if self.pdh is not None:
+            self.pdh.PdhCloseQuery(self.query)
+            self.pdh = None

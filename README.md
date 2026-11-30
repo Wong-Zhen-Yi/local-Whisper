@@ -10,14 +10,14 @@ Double-click **Start Local Dictation.cmd**. On a new PC, the launcher uses [uv](
 2. Hold **Mouse 4** (the first side button, usually Back) or **Ctrl + Windows** to speak, then release to transcribe. For hands-free dictation, press **Ctrl + F8** to start and again to finish. Press **Esc** to cancel.
 3. If you change windows before the transcript is ready, press **Ctrl + V** where you want it. Some apps, including apps running as administrator, may also require manual paste.
 
-Closing the main window keeps the shortcuts active in the system tray. Open the app again from its tray icon or launcher. To stop it, choose **Quit** from the tray menu.
+Closing the main window keeps the shortcuts active in the system tray. Open the app again from its tray icon or launcher. To stop it, choose **Quit** from the tray menu. After you update the code, double-click the launcher again: it installs any changed dependencies and replaces an older running session, unless a dictation is in progress.
 
 Local Dictation reserves Mouse 4 while it is running, including in the tray. Choosing a keyboard shortcut in Settings restores Mouse 4’s usual Back action.
 
 ## Settings
 
-- Dictation uses English. Select a microphone and the **Base**, **Small**, or **Turbo** model. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
-- **Reduce background noise** is on by default. It runs locally before transcription and helps with steady sounds like fan noise and microphone hiss.
+- Dictation uses English. Select a microphone and the **Base** or **Small** model. Small is more accurate; Base is faster. Settings shows the loaded model, whether it runs on the NVIDIA GPU or CPU, and how much RAM and GPU memory the app is using. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
+- **Reduce background noise** is on by default. It runs locally before transcription and helps with steady sounds like fan noise and microphone hiss. With the Base model, audio that clipped because the microphone was too loud is repaired before transcription.
 - Change either global shortcut, turn off automatic paste, or disable local transcript history. Use **History** to copy or delete saved entries.
 - For **Chrome Remote Desktop**, enable **Type with keyboard instead of paste** in Settings and keep automatic paste enabled. This sends the new transcript as physical keystrokes, bypassing the remote clipboard so an old transcript cannot be pasted. Keep the remote text field focused until typing finishes; press **Esc** to stop. Both PCs need matching keyboard layouts. Characters unavailable on the local keyboard layout leave the transcript ready to copy instead. Line breaks use **Shift + Enter** to avoid submitting chat forms.
 - In **Dictionary**, enter names and terms one per line. Use `open eye => OpenAI` to replace a phrase. Settings also offers light filler removal and optional spoken line breaks in English.

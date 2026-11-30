@@ -1,7 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if exist ".venv\Scripts\pythonw.exe" if exist ".venv\.local-dictation-ready" goto launch
+rem The ready marker holds a copy of uv.lock, so changed dependencies are installed on the next launch.
+if exist ".venv\Scripts\pythonw.exe" if exist ".venv\.local-dictation-ready" (
+    fc /b "uv.lock" ".venv\.local-dictation-ready" >nul 2>&1
+    if not errorlevel 1 goto launch
+    echo Updating Local Dictation...
+)
 
 where.exe uv.exe >nul 2>&1
 if errorlevel 1 (
@@ -20,7 +25,8 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-type nul > ".venv\.local-dictation-ready"
+copy /y "uv.lock" ".venv\.local-dictation-ready" >nul
 
 :launch
+rem A running session with older code closes itself and this launch takes over.
 start "Local Dictation" ".venv\Scripts\pythonw.exe" -m local_dictation

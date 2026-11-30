@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import logging
 import os
 import sqlite3
@@ -8,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from PySide6.QtCore import QMimeData, QObject, QTimer, Signal
 from PySide6.QtGui import QCursor
@@ -16,7 +18,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from . import windows
 from .audio import Capture, microphones
-from .storage import APP_DIR, MODELS, Store
+from .storage import APP_DIR, MODEL_SIZES, MODELS, Store
 from .transcription import Transcriber
 from .ui import STYLES, Indicator, Window, app_icon
 
@@ -59,6 +61,11 @@ class Dictation(QObject):
         self.notice_timer = QTimer(self)
         self.notice_timer.setSingleShot(True)
         self.notice_timer.timeout.connect(self.overlay.hide)
+        self.gpu_memory = windows.GpuMemory()
+        self.usage_timer = QTimer(self)
+        self.usage_timer.setInterval(2000)
+        self.usage_timer.timeout.connect(self.show_usage)
+        self.usage_timer.start()
         self.tray = QSystemTrayIcon(app.windowIcon(), self)
         self.tray.setToolTip("Local Dictation")
         self.tray_menu = QMenu(self.window)
@@ -169,6 +176,7 @@ class Dictation(QObject):
         }[phase]
         status = f"{model} · {self.backend}" if self.backend else f"Whisper {model}"
         self.window.show_state(phase, title, details, status)
+        self.show_usage()
         self.tray.setToolTip(f"Local Dictation · {title}")
         if phase in {"loading", "recording", "processing"}:
             self.timer.start()
@@ -176,6 +184,27 @@ class Dictation(QObject):
             self.timer.stop()
             self.overlay.hide()
             self.window.wave.advance(phase, 0)
+
+    def show_usage(self):
+        if not self.window.isVisible():
+            return
+        loaded = self.engine.settings_key[0] if self.engine.settings_key else self.settings.model
+        model = f"{MODELS[loaded]} ({MODEL_SIZES[loaded]} download)"
+        if self.phase == "loading":
+            device = "Loading…"
+        elif self.phase == "model_error" or not self.engine.device:
+            device = "Not loaded"
+        else:
+            device = f"{self.engine.device} ({self.engine.precision})"
+        ram = windows.process_memory()
+        gpu = self.gpu_memory.read() if self.engine.device == "NVIDIA GPU" else None
+        self.window.show_usage({
+            "model": model,
+            "device": device,
+            "ram": readable_size(ram) if ram else "Unavailable",
+            "gpu": (readable_size(gpu) if gpu is not None else "Unavailable") if self.engine.device == "NVIDIA GPU"
+            else "Not used",
+        })
 
     def shortcut(self, mode):
         if mode == "cancel_ctrl_windows":
@@ -430,6 +459,8 @@ class Dictation(QObject):
         self.cancelled.set()
         self.timer.stop()
         self.notice_timer.stop()
+        self.usage_timer.stop()
+        self.gpu_memory.close()
         self.typer.stop()
         self.typing_delivery = None
         self.overlay.hide()
@@ -441,6 +472,29 @@ class Dictation(QObject):
         self.worker.shutdown(wait=False, cancel_futures=True)
 
 
+def readable_size(size):
+    return f"{size / 2 ** 30:.1f} GB" if size >= 2 ** 30 else f"{size / 2 ** 20:.0f} MB"
+
+
+def code_version():
+    """Fingerprint the app code and locked dependencies so a newer launch can replace an older session."""
+    digest = hashlib.sha256()
+    if getattr(sys, "frozen", False):
+        # A packaged build has no source files; a rebuilt executable gets a new size or timestamp.
+        executable = Path(sys.executable).resolve()
+        stat = executable.stat()
+        digest.update(f"{executable}|{stat.st_size}|{stat.st_mtime_ns}".encode())
+        return digest.hexdigest()[:16].encode()
+    package = Path(__file__).resolve().parent
+    for path in [*sorted(package.glob("*.py")), package.parent / "uv.lock"]:
+        try:
+            digest.update(path.name.encode())
+            digest.update(path.read_bytes())
+        except OSError:
+            pass
+    return digest.hexdigest()[:16].encode()
+
+
 def main():
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalDictation.Windows")
     app = QApplication(sys.argv)
@@ -449,17 +503,30 @@ def main():
     app.setStyleSheet(STYLES)
     app.setWindowIcon(app_icon())
 
-    instance = QLocalSocket()
+    version = code_version()
     name = f"LocalDictation-{os.environ.get('USERNAME', 'Windows')}"
+    instance = QLocalSocket()
     instance.connectToServer(name)
     if instance.waitForConnected(250):
+        instance.write(version)
+        instance.waitForBytesWritten(500)
+        reply = bytes(instance.readAll()) if instance.bytesAvailable() or instance.waitForReadyRead(1500) else b""
         instance.disconnectFromServer()
-        return 0
+        if reply == b"busy":
+            QMessageBox.information(None, "Local Dictation", "An update is ready. Finish the current dictation, "
+                                    "then open Local Dictation again to load it.")
+        if reply != b"restart":
+            return 0
+
+    # An older session is shutting down for this update; take over once its listener closes.
     server = QLocalServer()
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
-    if not server.listen(name):
-        QMessageBox.warning(None, "Local Dictation", "The existing Local Dictation session could not be opened.")
-        return 1
+    deadline = time.monotonic() + 20
+    while not server.listen(name):
+        if time.monotonic() > deadline:
+            QMessageBox.warning(None, "Local Dictation", "The existing Local Dictation session could not be opened.")
+            return 1
+        time.sleep(0.25)
 
     try:
         store = Store()
@@ -472,11 +539,25 @@ def main():
         return 1
 
     def show_running_instance():
+        restart = False
         while server.hasPendingConnections():
             connection = server.nextPendingConnection()
+            ready = connection.bytesAvailable() or connection.waitForReadyRead(500)
+            other = bytes(connection.readAll()) if ready else b""
+            reply = b"show"
+            if other and other != version:
+                busy = controller.phase in {"recording", "processing"} or controller.typing_delivery is not None
+                reply = b"busy" if busy else b"restart"
+                restart = restart or not busy
+            connection.write(reply)
+            connection.waitForBytesWritten(500)
             connection.disconnectFromServer()
             connection.deleteLater()
-        controller.window.restore()
+        if restart:
+            server.close()
+            QTimer.singleShot(0, app.quit)
+        else:
+            controller.window.restore()
 
     server.newConnection.connect(show_running_instance)
     return app.exec()

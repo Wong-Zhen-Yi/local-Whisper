@@ -438,11 +438,30 @@ class Window(QMainWindow):
         self._combo(content, "microphone", "Microphone", [("", "Windows default input")])
         self.configuration["noise_reduction"] = QCheckBox("Reduce background noise")
         content.addWidget(self.configuration["noise_reduction"])
+        self.configuration["auto_gain"] = QCheckBox("Boost quiet and whispered speech automatically")
+        content.addWidget(self.configuration["auto_gain"])
         self._combo(content, "model", "Whisper model", [(key, name) for key, name in MODELS.items()])
         self._combo(content, "device", "Processing device", [("auto", "Automatic (NVIDIA if available)"), ("cpu", "CPU")])
         content.addWidget(label("Dictation language is set to English.", "secondary"))
-        content.addWidget(label("Each model needs a one-time download.", "secondary"))
+        content.addWidget(label("Base is the fastest. Small is more accurate and still quick on CPU. "
+                                "Each model needs a one-time download.", "secondary", True))
         layout.addWidget(audio)
+
+        usage, content = panel(spacing=8)
+        content.addWidget(label("Whisper in use", "heading"))
+        self.usage = {}
+        for key, name in (("model", "Model"), ("device", "Running on"), ("ram", "Memory (RAM)"),
+                          ("gpu", "GPU memory")):
+            row = box(True)
+            row.addWidget(label(name, "secondary"), 1)
+            value = label(wrap=True)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.addWidget(value, 2)
+            content.addLayout(row)
+            self.usage[key] = value
+        content.addWidget(label("Memory is for the whole app, including the loaded model. It updates while "
+                                "this window is open.", "secondary", True))
+        layout.addWidget(usage)
 
         shortcuts, content = panel()
         content.addWidget(label("Global shortcuts", "heading"))
@@ -544,6 +563,10 @@ class Window(QMainWindow):
         self.cancel.setVisible(phase in {"recording", "processing"})
         self.retry.setVisible(phase == "model_error")
         self.save_settings.setEnabled(phase in {"ready", "model_error"})
+
+    def show_usage(self, values):
+        for key, text in values.items():
+            self.usage[key].setText(text)
 
     def show_feedback(self, message, error=False, settings=False):
         for target in (self.feedback, self.settings_status) if settings else (self.feedback,):

@@ -8,7 +8,8 @@ from pathlib import Path
 from . import DEFAULT_TOGGLE, MOUSE4
 
 APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "Local Dictation"
-MODELS = {"base": "Base", "small": "Small", "turbo": "Turbo"}
+MODELS = {"base": "Base", "small": "Small"}
+MODEL_SIZES = {"base": "148 MB", "small": "484 MB"}
 
 
 @dataclass
@@ -27,6 +28,7 @@ class Settings:
     show_indicator: bool = True
     vocabulary: str = ""
     noise_reduction: bool = True
+    auto_gain: bool = True
 
 
 class Store:
