@@ -4,13 +4,13 @@ Local Dictation is a Windows voice-typing app powered by Whisper. It works offli
 
 ## Start
 
-Double-click **Start Local Dictation.cmd**. On a new PC, the launcher uses [uv](https://docs.astral.sh/uv/getting-started/installation/) to install Python and the locked dependencies. The app downloads the multilingual **Small** Whisper model on first launch, about 484 MB. Windows x64 is required. NVIDIA acceleration is installed when `nvidia-smi.exe` is available. You can also install it explicitly with `uv sync --locked --extra nvidia`.
+Double-click **Whisper flow.exe** in the repository folder, or **Start Local Dictation.cmd**. Run `build_exe.cmd` once to create the exe. It starts the app from the repository's current code, so it stays up to date after you pull changes and only needs rebuilding if `packaging\launcher.cs` changes. On a new PC, the launcher uses [uv](https://docs.astral.sh/uv/getting-started/installation/) to install Python and the locked dependencies. The app downloads the multilingual **Small** Whisper model on first launch, about 484 MB. Windows x64 is required. NVIDIA acceleration is installed when `nvidia-smi.exe` is available. You can also install it explicitly with `uv sync --locked --extra nvidia`.
 
 1. Open a text field in the app where you want to type.
 2. Hold **Mouse 4** (the first side button, usually Back) or **Ctrl + Windows** to speak, then release to transcribe. For hands-free dictation, press **Ctrl + F8** to start and again to finish. Press **Esc** to cancel.
 3. If you change windows before the transcript is ready, press **Ctrl + V** where you want it. Some apps, including apps running as administrator, may also require manual paste.
 
-Closing the main window keeps the shortcuts active in the system tray. Open the app again from its tray icon or launcher. To stop it, choose **Quit** from the tray menu. After you update the code, double-click the launcher again: it installs any changed dependencies and replaces an older running session, unless a dictation is in progress.
+Closing the main window keeps the shortcuts active in the system tray. Open the app again from its tray icon or launcher. To stop it, choose **Quit** from the tray menu. After you update the code, open the exe or launcher again: it installs any changed dependencies and replaces an older running session, unless a dictation is in progress.
 
 Local Dictation reserves Mouse 4 while it is running, including in the tray. Choosing a keyboard shortcut in Settings restores Mouse 4’s usual Back action.
 

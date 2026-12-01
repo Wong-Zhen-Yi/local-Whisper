@@ -1,21 +1,27 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-rem Builds dist\Whisper flow\Whisper flow.exe. Includes NVIDIA libraries when nvidia-smi is present.
+rem Builds "Whisper flow.exe" in the repository root. The exe runs the repository's current source, so it only
+rem needs rebuilding when packaging\launcher.cs changes.
+set "TARGET=%CD%\Whisper flow.exe"
+set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if not exist "%CSC%" (
+    echo The .NET Framework 4 C# compiler was not found at "%CSC%".
+    exit /b 1
+)
+
 where.exe nvidia-smi.exe >nul 2>&1
 if errorlevel 1 (set EXTRA=) else (set EXTRA=--extra nvidia)
 uv sync --locked %EXTRA% || exit /b 1
+copy /y "uv.lock" ".venv\.local-dictation-ready" >nul
 set PYTHONPATH=%CD%
 
-rem A running session locks the exe's files. Close it first (refused mid-dictation), then start the new build.
-set RELAUNCH=
-uv run --locked python -m local_dictation --quit
-if errorlevel 2 (set RELAUNCH=1) else if errorlevel 1 exit /b 1
-
 if not exist build mkdir build
-uv run --locked --with pyinstaller python packaging\make_icon.py build\whisper_flow.ico
-uv run --locked --with pyinstaller pyinstaller --noconfirm --clean --distpath dist --workpath build packaging\whisper_flow.spec
-set BUILD_ERROR=%ERRORLEVEL%
-if defined RELAUNCH if exist "dist\Whisper flow\Whisper flow.exe" start "" "dist\Whisper flow\Whisper flow.exe"
-if not "%BUILD_ERROR%"=="0" exit /b %BUILD_ERROR%
-echo Built "dist\Whisper flow\Whisper flow.exe"
+set ICON=
+uv run --locked python packaging\make_icon.py build\whisper_flow.ico && set "ICON=/win32icon:build\whisper_flow.ico"
+"%CSC%" /nologo /target:winexe /optimize+ %ICON% "/out:%TARGET%" packaging\launcher.cs || exit /b 1
+
+rem Replace a running session (it may be an older packaged build) with one started from the new exe.
+uv run --locked python -m local_dictation --quit
+if errorlevel 2 start "" "%TARGET%"
+echo Built "%TARGET%"
