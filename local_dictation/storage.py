@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sqlite3
 from contextlib import closing
@@ -7,6 +8,7 @@ from pathlib import Path
 
 from . import DEFAULT_TOGGLE, MOUSE4
 
+LOG = logging.getLogger(__name__)
 APP_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "Local Dictation"
 MODELS = {"base": "Base", "small": "Small"}
 MODEL_SIZES = {"base": "148 MB", "small": "484 MB"}
@@ -100,18 +102,27 @@ class Store:
         return path if path and path.is_file() else None
 
     def update_transcript(self, transcript_id, body):
+        """Replace a transcript's text. Returns False when the entry no longer exists."""
         with closing(self._database()) as database, database:
-            database.execute("UPDATE transcripts SET body = ? WHERE id = ?", (body, transcript_id))
+            return database.execute("UPDATE transcripts SET body = ? WHERE id = ?", (body, transcript_id)).rowcount > 0
 
     def delete_transcript(self, transcript_id):
         audio = self.recording(transcript_id)
         with closing(self._database()) as database, database:
             database.execute("DELETE FROM transcripts WHERE id = ?", (transcript_id,))
         if audio is not None:
-            audio.unlink(missing_ok=True)
+            remove_recording(audio)
 
     def clear_history(self):
         with closing(self._database()) as database, database:
             database.execute("DELETE FROM transcripts")
         for audio in self.recordings.glob("*.wav"):
-            audio.unlink(missing_ok=True)
+            remove_recording(audio)
+
+
+def remove_recording(path):
+    """Delete a stored recording. A file Windows keeps open is left for the 30-day purge."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        LOG.warning("Could not delete the recording %s now; it expires with the others.", path.name)

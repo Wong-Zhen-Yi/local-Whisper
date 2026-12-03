@@ -11,6 +11,7 @@ The worker payload is one JSON header line followed by a 16-bit mono WAV file (s
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -73,14 +74,9 @@ def transcribe(device, wav_path, settings, canceled):
         payload.seek(0)
         process = subprocess.Popen([exe, "linked", "run", "--app", APP_ID, "--device", device], stdin=payload,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
-        deadline = time.monotonic() + 600
-        while process.poll() is None:
-            if canceled.is_set() or time.monotonic() > deadline:
-                process.kill()
-                process.communicate()
-                raise RemoteError("canceled" if canceled.is_set() else f"{device} took too long to respond.")
-            time.sleep(0.05)
-        stdout, stderr = process.communicate()
+        # A cold worker loads Whisper first; after that, transcription runs far faster than real time.
+        seconds = max(0, os.path.getsize(wav_path) - 44) / 32000
+        stdout, stderr = _wait(process, canceled, 90 + 2 * seconds, f"{device} took too long to respond.")
     if process.returncode:
         reason = stderr.decode(errors="replace").strip().splitlines()
         raise RemoteError(reason[-1] if reason else f"The worker on {device} exited with {process.returncode}.")
@@ -90,13 +86,36 @@ def transcribe(device, wav_path, settings, canceled):
         raise RemoteError(f"The worker on {device} sent an unreadable reply.") from error
 
 
-def type_text(text):
-    """Type `text` into the focused Computer Link session. Returns an error message, or "" on success."""
+def _wait(process, canceled, timeout, late):
+    """Wait for `process` while draining its pipes, so a full pipe can never stall it. Returns (stdout, stderr)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return process.communicate(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            if canceled.is_set() or time.monotonic() > deadline:
+                process.kill()
+                process.communicate()
+                raise RemoteError("canceled" if canceled.is_set() else late) from None
+
+
+def type_text(text, canceled):
+    """Type `text` into the focused Computer Link session. Returns an error message, or "" on success.
+
+    Setting `canceled` stops Computer Link, so no further text is typed.
+    """
+    exe = program()
+    if exe is None:
+        return "Computer Link is not installed."
     try:
-        result = _run(["type", "--app", SENDER], text.encode("utf-8"), timeout=120)
-    except (OSError, RemoteError, subprocess.TimeoutExpired) as error:
+        process = subprocess.Popen([exe, "type", "--app", SENDER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
+        process.stdin.write(text.encode("utf-8"))
+        process.stdin.close()
+        _, stderr = _wait(process, canceled, 120, "Computer Link did not finish typing in time.")
+    except (OSError, RemoteError) as error:
         return str(error) or "Computer Link did not respond."
-    if result.returncode:
-        reason = result.stderr.decode(errors="replace").strip().splitlines()
+    if process.returncode:
+        reason = stderr.decode(errors="replace").strip().splitlines()
         return reason[-1] if reason else "Computer Link could not type the transcript."
     return ""

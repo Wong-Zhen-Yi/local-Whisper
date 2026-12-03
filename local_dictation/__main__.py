@@ -16,7 +16,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from . import recordings, remote, windows
+from . import recordings, remote, storage, windows
 from .audio import Capture, microphones
 from .storage import APP_DIR, MODEL_SIZES, MODELS, Store
 from .transcription import Transcriber
@@ -30,7 +30,8 @@ class Dictation(QObject):
     capture_finished = Signal(object, object)
     transcription_finished = Signal(object)
     workers_found = Signal(object)
-    link_typed = Signal(str)
+    link_typed = Signal(int, str)
+    fallback_loaded = Signal(object)
     retranscribed = Signal(object)
 
     def __init__(self, app, store):
@@ -60,7 +61,11 @@ class Dictation(QObject):
         self.remote_backend = None
         self.pending_audio = None
         self.link_typing = False
+        self.link_job = 0
+        self.fallback_error = False
         self.lookup = ThreadPoolExecutor(max_workers=1, thread_name_prefix="computer-link")
+        # Typing gets its own thread so it never waits behind a slow worker lookup.
+        self.link_typist = ThreadPoolExecutor(max_workers=1, thread_name_prefix="computer-link-type")
         try:
             recordings.purge(store.recordings)
         except OSError:
@@ -107,6 +112,7 @@ class Dictation(QObject):
         self.window.retranscribe_requested.connect(self.retranscribe)
         self.workers_found.connect(self.on_workers_found)
         self.link_typed.connect(self.on_link_typed)
+        self.fallback_loaded.connect(self.on_fallback_loaded)
         self.retranscribed.connect(self.on_retranscribed)
         self.model_finished.connect(self.on_model_loaded)
         self.capture_finished.connect(self.on_recorded)
@@ -182,17 +188,30 @@ class Dictation(QObject):
         self.workers_checked = True
         if not self.settings.worker_pc:
             self.workers = []
-        elif not self.workers and self.engine.model is None and not self.closing:
+        elif not self.workers and self.engine.model is None and not self.closing and not self.fallback_error:
             # No worker PC answered, so this PC is the fallback. Load Whisper in the background.
-            self.worker.submit(self.preload_local)
+            self.preload_local()
         if self.phase in {"ready", "model_error"}:
             self.set_phase(self.phase)
 
     def preload_local(self):
+        self.worker.submit(self.engine.load, self.settings.model, self.settings.device).add_done_callback(
+            self.fallback_loaded.emit)
+
+    def on_fallback_loaded(self, work):
         try:
-            self.backend = self.engine.load(self.settings.model, self.settings.device)
+            self.backend = work.result()
+            self.fallback_error = False
         except Exception:
             LOG.exception("Local Whisper fallback could not load.")
+            # Don't retry every minute; Settings changes or Retry try again.
+            self.fallback_error = True
+            if not self.workers and self.phase == "ready":
+                self.window.show_feedback("No worker PC was found, and Whisper couldn’t load on this PC. Check "
+                                          "your connection or Computer Link, or choose another model in Settings.",
+                                          error=True)
+        if self.phase in {"ready", "model_error"}:
+            self.set_phase(self.phase)
 
     def route(self, audio, recording, settings, canceled):
         """Transcribe on a worker PC when one is available, otherwise on this PC. Returns (text, backend)."""
@@ -210,6 +229,7 @@ class Dictation(QObject):
         return self.engine.transcribe(recording, settings, canceled)
 
     def load_model(self):
+        self.fallback_error = False
         self.backend = None
         self.set_phase("loading")
         self.worker.submit(self.engine.load, self.settings.model, self.settings.device).add_done_callback(
@@ -379,11 +399,22 @@ class Dictation(QObject):
             except OSError:
                 LOG.exception("Could not store the recording. Transcribing on this PC.")
                 audio = None
-            transcript, backend = self.route(audio, recording, self.source_settings, self.cancelled)
+            try:
+                transcript, backend = self.route(audio, recording, self.source_settings, self.cancelled)
+            except BaseException:
+                self.discard_audio(audio.name if audio else None)
+                raise
             return transcript, backend, audio.name if audio else None
+
+    def discard_audio(self, name):
+        """Delete a recording that no history entry will point to, so the user is never left with orphans."""
+        if name:
+            storage.remove_recording(self.store.recordings / name)
 
     def on_transcribed(self, work):
         if self.cancelled.is_set() or self.closing:
+            if not work.exception():
+                self.discard_audio(work.result()[2])
             self.finish("Dictation canceled.")
             return
         try:
@@ -393,6 +424,7 @@ class Dictation(QObject):
             self.finish("Transcription failed. Try again, or select CPU in Settings.", error=True)
             return
         if not transcript:
+            self.discard_audio(self.pending_audio)
             self.finish("No speech detected. Check the microphone and try again.", notice="No speech detected")
             return
         self.pending_paste = (transcript, time.monotonic() + 0.8)
@@ -412,10 +444,12 @@ class Dictation(QObject):
             # Typed on the far side of the focused Computer Link session; paste is the fallback.
             self.typing_delivery = (transcript, copied)
             self.link_typing = True
-            self.window.show_state("processing", "Typing in Computer Link", "Keep the session window focused.",
-                                   f"{MODELS[self.settings.model]} · {self.backend}")
-            self.lookup.submit(remote.type_text, transcript).add_done_callback(
-                lambda work: self.link_typed.emit(work.result() if not work.exception() else str(work.exception())))
+            self.link_job += 1
+            job = self.link_job
+            self.window.show_state("processing", "Typing in Computer Link", "Keep the session window focused. "
+                                   "Press Esc to stop.", f"{MODELS[self.settings.model]} · {self.backend}")
+            self.link_typist.submit(remote.type_text, transcript, self.cancelled).add_done_callback(
+                lambda work: self.link_typed.emit(job, str(work.exception()) if work.exception() else work.result()))
             return
         if eligible and self.source_settings.remote_typing:
             self.typing_delivery = (transcript, copied)
@@ -426,8 +460,8 @@ class Dictation(QObject):
         inserted = copied and eligible and windows.paste(self.target)
         self.complete_delivery(transcript, copied, inserted)
 
-    def on_link_typed(self, error):
-        if not self.link_typing or self.typing_delivery is None:
+    def on_link_typed(self, job, error):
+        if job != self.link_job or not self.link_typing or self.typing_delivery is None:
             return
         self.link_typing = False
         transcript, copied = self.typing_delivery
@@ -457,6 +491,11 @@ class Dictation(QObject):
             except sqlite3.Error:
                 LOG.exception("Could not save transcript history.")
                 saved = False
+                self.discard_audio(self.pending_audio)
+        else:
+            # With history off, the recording was only needed to reach the worker PC.
+            self.discard_audio(self.pending_audio)
+        self.pending_audio = None
         typed = self.source_settings.remote_typing
         message = ("Typed in the Computer Link session." if linked else "Text sent as keyboard input." if typed
                    else "Paste sent to the active app.") if inserted else "Copied to clipboard. Press Ctrl + V to paste."
@@ -527,14 +566,18 @@ class Dictation(QObject):
             self.finish("No speech detected in the stored recording.", error=True)
             return
         try:
-            self.store.update_transcript(transcript_id, text)
+            updated = self.store.update_transcript(transcript_id, text)
             self.refresh_history()
         except sqlite3.Error:
             LOG.exception("Could not save the new transcript.")
             self.finish("The new transcript could not be saved to history.", error=True)
             return
         self.set_latest(text)
-        self.finish(f"Transcribed again on {self.backend}. The history entry was updated.")
+        if updated:
+            self.finish(f"Transcribed again on {self.backend}. The history entry was updated.")
+        else:
+            self.finish(f"Transcribed again on {self.backend}. The history entry was deleted meanwhile, so the "
+                        "text is only in Latest transcript.")
 
     def copy(self, text):
         if text:
@@ -584,8 +627,10 @@ class Dictation(QObject):
             self.check_workers()
         if self.settings.worker_pc and self.phase != "model_error":
             # A worker PC transcribes; the local model reloads lazily only if it is needed as the fallback.
-            if (previous.model, previous.device) != (updated.model, updated.device) and self.engine.model is not None:
-                self.worker.submit(self.preload_local)
+            if (previous.model, previous.device) != (updated.model, updated.device):
+                self.fallback_error = False
+                if self.engine.model is not None or not self.workers:
+                    self.preload_local()
         elif (previous.model, previous.device) != (updated.model, updated.device) or self.phase == "model_error" \
                 or (previous.worker_pc and self.engine.model is None):
             self.load_model()
@@ -641,6 +686,7 @@ class Dictation(QObject):
         self.worker_timer.stop()
         self.worker.shutdown(wait=False, cancel_futures=True)
         self.lookup.shutdown(wait=False, cancel_futures=True)
+        self.link_typist.shutdown(wait=False, cancel_futures=True)
 
 
 def readable_size(size):

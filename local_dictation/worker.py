@@ -110,13 +110,23 @@ class Engine:
 
 
 def serve():
+    import fcntl
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     path = socket_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # One server per user: a second one started by a racing request finds the lock held and leaves.
+    lock = open(path.parent / "worker.lock", "w")  # noqa: SIM115 - held for the server's lifetime
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        LOG.info("Another dictation worker is already running.")
+        return
     path.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path))
     os.chmod(path, 0o600)
+    owned = os.stat(path).st_ino
     server.listen(4)
     server.settimeout(60)
     engine = Engine()
@@ -142,7 +152,12 @@ def serve():
             last_used = time.monotonic()
     finally:
         server.close()
-        path.unlink(missing_ok=True)
+        try:
+            if os.stat(path).st_ino == owned:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        lock.close()
         LOG.info("Dictation worker stopped after %d idle minutes.", IDLE_SECONDS // 60)
 
 
@@ -164,7 +179,8 @@ def connect(start_timeout=120):
                 started = subprocess.Popen([sys.executable, "-m", "local_dictation.worker", "serve"],
                                            stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                            start_new_session=True, cwd=Path(__file__).resolve().parent.parent)
-        elif started.poll() is not None:
+        elif started.poll() not in (None, 0):
+            # Exit code 0 means another server already holds the lock; keep waiting for its socket.
             raise RuntimeError("The dictation worker could not start. See its log in " + str(runtime_dir()))
         if time.monotonic() > deadline:
             raise TimeoutError("The dictation worker took too long to start.")
