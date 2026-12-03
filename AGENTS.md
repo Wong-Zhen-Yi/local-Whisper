@@ -32,4 +32,4 @@ Use short imperative commit subjects, such as `Add local background noise reduct
 
 ## Privacy & Agent Instructions
 
-Keep recordings, transcripts, settings, model caches, and logs out of Git. Runtime data belongs under `%LOCALAPPDATA%\Local Dictation`. Preserve offline operation and temporary-audio cleanup. Save any 3D designs and associated exports in `C:\Users\Wong Remote Box\Documents\GitHub\FreeCAD-3D-Designs` unless explicitly directed elsewhere.
+Keep recordings, transcripts, settings, model caches, and logs out of Git. Runtime data belongs under `%LOCALAPPDATA%\Local Dictation`. Recordings are kept in its `recordings` folder for 30 days (`recordings.py`) so they can be re-analysed; preserve that retention and the deletion with history entries. Dictation may only leave this PC for a worker PC through Computer Link linked apps (`remote.py`, `worker.py`), and local transcription must keep working offline as the fallback. Save any 3D designs and associated exports in `C:\Users\Wong Remote Box\Documents\GitHub\FreeCAD-3D-Designs` unless explicitly directed elsewhere.

@@ -228,6 +228,7 @@ class Window(QMainWindow):
     vocabulary_requested = Signal(str)
     delete_requested = Signal(int)
     clear_requested = Signal()
+    retranscribe_requested = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -387,11 +388,16 @@ class Window(QMainWindow):
         self.history_clear.clicked.connect(self.clear_requested.emit)
         self.history_delete = button("Delete selected")
         self.history_delete.clicked.connect(self._delete_selected)
+        self.history_retranscribe = button("Transcribe again")
+        self.history_retranscribe.setToolTip("Run the stored recording through Whisper again. "
+                                             "Recordings are kept for 30 days.")
+        self.history_retranscribe.clicked.connect(self._retranscribe_selected)
         self.history_copy = button("Copy selected")
         self.history_copy.clicked.connect(lambda: self.copy_requested.emit(self.history_preview.toPlainText()))
         actions.addWidget(self.history_clear)
         actions.addStretch(1)
         actions.addWidget(self.history_delete)
+        actions.addWidget(self.history_retranscribe)
         actions.addWidget(self.history_copy)
         content.addLayout(actions)
         layout.addWidget(widget, 1)
@@ -442,6 +448,11 @@ class Window(QMainWindow):
         content.addWidget(self.configuration["auto_gain"])
         self._combo(content, "model", "Whisper model", [(key, name) for key, name in MODELS.items()])
         self._combo(content, "device", "Processing device", [("auto", "Automatic (NVIDIA if available)"), ("cpu", "CPU")])
+        self.configuration["worker_pc"] = QCheckBox("Transcribe on a worker PC through Computer Link")
+        content.addWidget(self.configuration["worker_pc"])
+        content.addWidget(label("When a PC offering the Whisper flow worker is online, recordings are sent there "
+                                "and this PC does no transcription. If none is found, this PC transcribes.",
+                                "secondary", True))
         content.addWidget(label("Dictation language is set to English.", "secondary"))
         content.addWidget(label("Base is the fastest. Small is more accurate and still quick on CPU. "
                                 "Each model needs a one-time download.", "secondary", True))
@@ -450,7 +461,7 @@ class Window(QMainWindow):
         usage, content = panel(spacing=8)
         content.addWidget(label("Whisper in use", "heading"))
         self.usage = {}
-        for key, name in (("model", "Model"), ("device", "Running on"), ("ram", "Memory (RAM)"),
+        for key, name in (("worker", "Worker PC"), ("model", "Local model"), ("device", "Running on"), ("ram", "Memory (RAM)"),
                           ("gpu", "GPU memory")):
             row = box(True)
             row.addWidget(label(name, "secondary"), 1)
@@ -529,6 +540,12 @@ class Window(QMainWindow):
         self.history_preview.setPlainText(self.history_rows.get(transcript_id, ""))
         self.history_copy.setEnabled(transcript_id is not None)
         self.history_delete.setEnabled(transcript_id is not None)
+        self.history_retranscribe.setEnabled(transcript_id is not None)
+
+    def _retranscribe_selected(self):
+        item = self.history.currentItem()
+        if item is not None:
+            self.retranscribe_requested.emit(item.data(Qt.ItemDataRole.UserRole))
 
     def _delete_selected(self):
         item = self.history.currentItem()

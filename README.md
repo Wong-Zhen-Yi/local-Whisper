@@ -14,6 +14,22 @@ Closing the main window keeps the shortcuts active in the system tray. Open the 
 
 Local Dictation reserves Mouse 4 while it is running, including in the tray. Choosing a keyboard shortcut in Settings restores Mouse 4’s usual Back action.
 
+## Worker PC through Computer Link
+
+Whisper flow can send dictation to another PC on your tailnet and do no transcription on this PC. It uses the **Linked apps** feature of [Computer Link](https://github.com/Wong-Zhen-Yi/computer-link): `computer-link.exe` must be on `PATH` on this PC, and the worker PC must run a Computer Link host that offers the `whisper-flow` linked app.
+
+- With **Transcribe on a worker PC through Computer Link** on (the default), the app checks for worker PCs at startup and every minute. Settings shows which worker PC it found. When one is online, the recording goes there and the Whisper model doesn't load on this PC. If no worker is found, or the worker fails, this PC transcribes. It then loads the selected model in the background.
+- When you dictate into a focused Computer Link session window, the transcript is typed on the remote desktop through `computer-link type`, with no remote clipboard or matching keyboard layouts. If that fails, the app pastes instead.
+
+Set up a Linux worker PC (x86-64, NVIDIA optional) from a copy of this repository:
+
+```sh
+uv sync --locked --extra nvidia          # or without --extra on a CPU-only PC
+computer-link linked register --app whisper-flow -- "$PWD/.venv/bin/python" -m local_dictation.worker
+```
+
+Each request runs `python -m local_dictation.worker` with a JSON header line and a WAV file on stdin. That process passes the request to a background worker, which keeps Whisper loaded and exits after 30 idle minutes. Models are cached in `~/.cache/local-dictation/models`, and the worker log is in `$XDG_RUNTIME_DIR/local-dictation/worker.log`.
+
 ## Settings
 
 - Dictation uses English. Select a microphone and the **Base** or **Small** model. Small is more accurate; Base is faster. Settings shows the loaded model, whether it runs on the NVIDIA GPU or CPU, and how much RAM and GPU memory the app is using. Use **Automatic** to try NVIDIA acceleration with a CPU fallback, or select **CPU** directly.
@@ -24,7 +40,7 @@ Local Dictation reserves Mouse 4 while it is running, including in the tray. Cho
 
 ## Local storage
 
-Models, settings, and optional transcript history live under `%LOCALAPPDATA%\Local Dictation`. Audio is held in a temporary file that closes and is removed after transcription or cancellation. Dictation has no built-in duration limit and uses available temporary disk space. The app transcribes speech in chunks for long sessions.
+Models, settings, and optional transcript history live under `%LOCALAPPDATA%\Local Dictation`. Each recording is saved as a WAV file in its `recordings` folder, so a dictation can be handed to a worker PC or transcribed again with **Transcribe again** in History. Recordings are deleted after 30 days, when their history entry is deleted, or when history is cleared. A recording sent to a worker PC travels over Computer Link's encrypted connection and is processed in memory there. Dictation has no built-in duration limit and uses available temporary disk space. The app transcribes speech in chunks for long sessions.
 
 The app leaves the latest transcript on the Windows clipboard for manual paste. By default, automatic insertion also uses the clipboard; remote typing sends keystrokes instead. Clipboard entries are marked to exclude them from Windows clipboard history and cloud sync. Text subsequently pasted into other apps is subject to those apps’ behavior. Disable **Save new transcripts in local history** to stop writing new entries. Use **Clear history** to erase entries already saved.
 

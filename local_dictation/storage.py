@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import DEFAULT_TOGGLE, MOUSE4
 
-APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "Local Dictation"
+APP_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "Local Dictation"
 MODELS = {"base": "Base", "small": "Small"}
 MODEL_SIZES = {"base": "148 MB", "small": "484 MB"}
 
@@ -22,6 +22,7 @@ class Settings:
     ctrl_windows_hold: bool = True
     auto_paste: bool = True
     remote_typing: bool = False
+    worker_pc: bool = True
     keep_history: bool = True
     clean_fillers: bool = True
     spoken_breaks: bool = False
@@ -35,6 +36,7 @@ class Store:
     def __init__(self, directory=APP_DIR):
         self.directory = directory
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.recordings = self.directory / "recordings"
 
     def load_settings(self):
         try:
@@ -72,14 +74,17 @@ class Store:
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 body TEXT NOT NULL
             )""")
+            columns = {row[1] for row in database.execute("PRAGMA table_info(transcripts)")}
+            if "audio" not in columns:
+                database.execute("ALTER TABLE transcripts ADD COLUMN audio TEXT")
         except sqlite3.Error:
             database.close()
             raise
         return database
 
-    def add_transcript(self, body):
+    def add_transcript(self, body, audio=None):
         with closing(self._database()) as database, database:
-            database.execute("INSERT INTO transcripts (body) VALUES (?)", (body,))
+            database.execute("INSERT INTO transcripts (body, audio) VALUES (?, ?)", (body, audio))
 
     def transcripts(self):
         if not (self.directory / "history.sqlite3").exists():
@@ -87,10 +92,26 @@ class Store:
         with closing(self._database()) as database:
             return database.execute("SELECT id, created_at, body FROM transcripts ORDER BY id DESC").fetchall()
 
+    def recording(self, transcript_id):
+        """The stored recording for a transcript, or None when it was never kept or has expired."""
+        with closing(self._database()) as database:
+            row = database.execute("SELECT audio FROM transcripts WHERE id = ?", (transcript_id,)).fetchone()
+        path = self.recordings / row[0] if row and row[0] else None
+        return path if path and path.is_file() else None
+
+    def update_transcript(self, transcript_id, body):
+        with closing(self._database()) as database, database:
+            database.execute("UPDATE transcripts SET body = ? WHERE id = ?", (body, transcript_id))
+
     def delete_transcript(self, transcript_id):
+        audio = self.recording(transcript_id)
         with closing(self._database()) as database, database:
             database.execute("DELETE FROM transcripts WHERE id = ?", (transcript_id,))
+        if audio is not None:
+            audio.unlink(missing_ok=True)
 
     def clear_history(self):
         with closing(self._database()) as database, database:
             database.execute("DELETE FROM transcripts")
+        for audio in self.recordings.glob("*.wav"):
+            audio.unlink(missing_ok=True)

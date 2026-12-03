@@ -27,13 +27,33 @@ class Transcriber:
         self.checked_cuda_paths = False
 
     def _cuda_available(self):
-        if not self.checked_cuda_paths:
+        if not self.checked_cuda_paths and sys.platform == "win32":
             # A PyInstaller build keeps the NVIDIA wheels' DLLs under its bundle folder.
             frozen = getattr(sys, "_MEIPASS", None)
             packages = Path(frozen) / "nvidia" if frozen else Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
             directories = [path for path in packages.glob("*/bin") if path.is_dir()]
             self.dll_paths = [os.add_dll_directory(str(path)) for path in directories]
             os.environ["PATH"] = os.pathsep.join([*(str(path) for path in directories), os.environ.get("PATH", "")])
+            self.checked_cuda_paths = True
+        elif not self.checked_cuda_paths:
+            # On Linux the NVIDIA wheels' libraries aren't on the loader path, so load them up front.
+            import ctypes
+            import sysconfig
+
+            packages = Path(sysconfig.get_paths()["purelib"]) / "nvidia"
+            pending = sorted(packages.glob("*/lib/lib*.so*"))
+            # Libraries depend on each other, so retry until a pass loads nothing new.
+            while pending:
+                failed = []
+                for library in pending:
+                    try:
+                        self.dll_paths.append(ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL))
+                    except OSError:
+                        failed.append(library)
+                if len(failed) == len(pending):
+                    LOG.debug("Could not preload %s", ", ".join(path.name for path in failed))
+                    break
+                pending = failed
             self.checked_cuda_paths = True
         import ctranslate2
 
