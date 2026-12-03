@@ -244,7 +244,7 @@ def automatic_gain(samples):
     max_gain_db, noise_ceiling_db = (32.0, -38.0) if quiet else (18.0, -48.0)
 
     # Follow the speech level over about 1.5 seconds so the gain tracks the voice, not each syllable.
-    window = np.ones(75)
+    window = np.ones(min(75, count))  # "same" convolution returns the longer length, so never exceed count
     speech_frames = np.convolve(speech.astype(np.float64), window, "same")
     speech_power = np.convolve(power * speech, window, "same")
     overall = 10 * np.log10(np.mean(power[speech]))
