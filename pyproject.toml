@@ -1,13 +1,10 @@
 [project]
 name = "local-dictation"
-version = "1.0.0"
-description = "Private, system-wide Whisper dictation for Windows"
+version = "2.0.0"
+description = "Whisper transcription worker and offline fallback for Whisper flow"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "faster-whisper==1.2.1",
-    # The Linux worker is headless: it needs Whisper only, not the Windows GUI or audio capture.
-    "pyside6-essentials>=6.8,<7; sys_platform == 'win32'",
-    "sounddevice>=0.5,<0.6; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

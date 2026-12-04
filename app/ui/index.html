@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Whisper flow</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f6f5fb, #11131c);
+  --rail: light-dark(#eceaf6, #161824);
+  --panel: light-dark(#ffffff, #1a1d2a);
+  --studio: light-dark(#efecff, #20213a);
+  --line: light-dark(#d9d6ea, #2e3144);
+  --text: light-dark(#1b1a2b, #f1f1fa);
+  --muted: light-dark(#5d5b75, #aeb1c8);
+  --brand: light-dark(#5a4fd0, #b4acff);
+  --brand-text: light-dark(#ffffff, #191634);
+  --wave: light-dark(#6c62d9, #d1c6ff);
+  --error: light-dark(#b3261e, #ffb4b4);
+  --focus: light-dark(#3d32b8, #cfc7ff);
+  accent-color: var(--brand);
+  scrollbar-color: light-dark(#a9a6c2, #4a4d66) transparent;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  display: grid; grid-template-columns: 200px 1fr;
+}
+button, select, textarea, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+nav { background: var(--rail); border-right: 1px solid var(--line); padding: 22px 12px; display: flex; flex-direction: column; gap: 6px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; margin: 0 4px 22px; }
+.brand svg { flex: none; }
+nav button { all: unset; padding: 9px 14px; border-radius: 8px; color: var(--muted); cursor: pointer; }
+nav button:hover { background: color-mix(in oklab, var(--brand) 10%, transparent); color: var(--text); }
+nav button[aria-current="page"] { background: color-mix(in oklab, var(--brand) 18%, transparent); color: var(--text); font-weight: 600; }
+nav button:focus-visible { outline: 2px solid var(--focus); }
+nav .foot { margin-top: auto; color: var(--muted); font-size: 12px; padding: 0 6px; }
+
+main { overflow: auto; padding: 24px 28px; }
+section[hidden] { display: none; }
+section { display: flex; flex-direction: column; gap: 16px; max-width: 900px; min-height: 100%; }
+header { display: flex; align-items: center; gap: 12px; }
+h1 { font-size: 30px; font-weight: 650; margin: 0; flex: 1; }
+h2 { font-size: 17px; font-weight: 650; margin: 0; }
+.muted { color: var(--muted); margin: 0; }
+.pill { border: 1px solid var(--line); background: var(--studio); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.studio { background: var(--studio); border-radius: 18px; padding: 18px; text-align: center; gap: 6px; }
+.studio h2 { font-size: 24px; }
+
+.wave { display: flex; justify-content: center; align-items: center; gap: 4px; height: 80px; }
+.wave i { width: 3px; border-radius: 3px; background: var(--wave); height: 6px; opacity: .55; transition: height 90ms linear; }
+.wave.recording i { opacity: 1; }
+.wave.processing i { animation: pulse 1.1s ease-in-out infinite; animation-delay: calc(var(--i) * -60ms); opacity: .85; }
+@keyframes pulse { 0%, 100% { height: 6px; } 50% { height: 46px; } }
+@media (prefers-reduced-motion: reduce) { .wave.processing i { animation: none; height: 20px; } }
+
+.row { display: flex; gap: 8px; align-items: center; }
+.row.end { justify-content: flex-end; }
+.row.center { justify-content: center; }
+.spacer { flex: 1; }
+.cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.shortcut { font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; color: var(--brand); }
+
+button.action { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+button.action:hover:not(:disabled) { border-color: var(--brand); }
+button.primary { background: var(--brand); color: var(--brand-text); border-color: var(--brand); padding: 9px 22px; }
+button:disabled { opacity: .5; cursor: default; }
+
+.transcript { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 60px; margin: 0; user-select: text; }
+.transcript:empty::before { content: attr(data-empty); color: var(--muted); }
+.feedback { min-height: 20px; margin: 0; }
+.feedback.error { color: var(--error); }
+
+.history { display: grid; grid-template-columns: minmax(200px, 2fr) 3fr; gap: 12px; min-height: 280px; flex: 1; }
+.entries { border: 1px solid var(--line); border-radius: 10px; overflow: auto; max-height: 52vh; padding: 4px; margin: 0; }
+.entries label { display: block; padding: 8px 10px; border-radius: 7px; cursor: pointer; }
+.entries label:has(:checked) { background: color-mix(in oklab, var(--brand) 18%, transparent); }
+.entries input { position: absolute; opacity: 0; pointer-events: none; }
+.entries label:has(:focus-visible) { outline: 2px solid var(--focus); }
+.entries time { display: block; font-size: 12px; color: var(--muted); }
+.entries span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.preview { border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: auto; max-height: 52vh; }
+
+textarea { width: 100%; min-height: 240px; resize: vertical; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+label.field { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; align-items: center; }
+select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+label.check { display: flex; gap: 10px; align-items: flex-start; }
+label.check input { margin-top: 3px; width: 16px; height: 16px; }
+dl.usage { display: grid; grid-template-columns: 1fr 2fr; gap: 6px 12px; margin: 0; }
+dl.usage dt { color: var(--muted); }
+dl.usage dd { margin: 0; user-select: text; }
+.footer { position: sticky; bottom: -24px; background: var(--bg); padding: 10px 0 14px; display: flex; gap: 12px; align-items: center; }
+
+dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--text); padding: 20px; max-width: 420px; }
+dialog h1 { font-size: 19px; margin-bottom: 8px; }
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { background: rgb(0 0 0 / .45); overflow: hidden; overscroll-behavior: contain; }
+dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+
+@media (max-width: 760px) { body { grid-template-columns: 1fr; } nav { flex-direction: row; flex-wrap: wrap; padding: 10px; } .brand, nav .foot { display: none; } .cards, .history { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<nav aria-label="Pages">
+  <div class="brand">
+    <svg width="30" height="30" viewBox="0 0 40 40" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="11" fill="#b4acff"/><g stroke="#292144" stroke-width="2.6" stroke-linecap="round"><path d="M10 17v6M15 13.5v13M20 9.5v21M25 13.5v13M30 17v6"/></g></svg>
+    Whisper flow
+  </div>
+  <button type="button" data-page="dictation" aria-current="page">Dictation</button>
+  <button type="button" data-page="history">History</button>
+  <button type="button" data-page="dictionary">Dictionary</button>
+  <button type="button" data-page="settings">Settings</button>
+  <p class="foot">Transcribes on this PC. Nothing leaves it.</p>
+</nav>
+
+<main>
+  <section id="dictation" aria-labelledby="dictation-title">
+    <header><h1 id="dictation-title">Dictation</h1><span class="pill" id="status">Starting up</span></header>
+    <p class="muted">Use a shortcut to dictate into the app you’re writing in.</p>
+    <div class="panel studio">
+      <div class="wave" id="wave" aria-hidden="true"></div>
+      <h2 id="state-title">Ready to dictate</h2>
+      <p class="muted" id="state-details"></p>
+      <div class="row center">
+        <button type="button" class="action primary" id="record">Start dictation</button>
+        <button type="button" class="action" id="cancel" hidden>Cancel</button>
+      </div>
+    </div>
+    <div class="cards">
+      <div class="panel"><span>Hold to talk</span><span class="shortcut" id="hold-shortcut"></span></div>
+      <div class="panel"><span>Hands-free</span><span class="shortcut" id="toggle-shortcut"></span></div>
+    </div>
+    <div class="panel">
+      <div class="row"><h2 class="spacer">Latest transcript</h2><button type="button" class="action" id="copy-latest" disabled>Copy</button></div>
+      <p class="transcript" id="latest" data-empty="Your most recent dictation will appear here."></p>
+    </div>
+    <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
+  </section>
+
+  <section id="history" aria-labelledby="history-title" hidden>
+    <header><h1 id="history-title">History</h1></header>
+    <p class="muted">Browse or copy transcripts saved on this PC.</p>
+    <div class="panel">
+      <div class="history">
+        <fieldset class="entries" id="entries" aria-label="Saved transcripts"></fieldset>
+        <p class="preview transcript" id="history-preview" data-empty="No saved transcript selected."></p>
+      </div>
+      <div class="row">
+        <button type="button" class="action" id="clear" command="show-modal" commandfor="confirm-clear">Clear history</button>
+        <span class="spacer"></span>
+        <button type="button" class="action" id="delete">Delete selected</button>
+        <button type="button" class="action" id="again" title="Run the stored recording through Whisper again.">Transcribe again</button>
+        <button type="button" class="action" id="copy-selected">Copy selected</button>
+      </div>
+    </div>
+    <p class="feedback" data-mirror role="status" aria-live="polite"></p>
+  </section>
+
+  <section id="dictionary" aria-labelledby="dictionary-title" hidden>
+    <header><h1 id="dictionary-title">Dictionary</h1></header>
+    <p class="muted">Give Whisper the names and terms you use often.</p>
+    <div class="panel">
+      <h2>Your vocabulary</h2>
+      <p class="muted" id="vocabulary-help">Enter one term per line. For a replacement, use a format such as ‘open eye => OpenAI’.</p>
+      <textarea id="vocabulary" aria-labelledby="dictionary-title" aria-describedby="vocabulary-help" placeholder="Yeti Orb&#10;open eye => OpenAI" spellcheck="false"></textarea>
+      <div class="row"><p class="muted spacer" id="dictionary-status" role="status" aria-live="polite"></p><button type="button" class="action primary" id="save-vocabulary">Save dictionary</button></div>
+    </div>
+  </section>
+
+  <section id="settings" aria-labelledby="settings-title" hidden>
+    <header><h1 id="settings-title">Settings</h1></header>
+    <p class="muted">Choose how Whisper flow captures and inserts your speech.</p>
+    <form id="settings-form">
+      <div class="panel">
+        <h2>Audio and Whisper</h2>
+        <label class="field">Microphone <select name="microphone" id="microphone"></select></label>
+        <label class="check"><input type="checkbox" name="noise_reduction"> Reduce background noise</label>
+        <label class="check"><input type="checkbox" name="auto_gain"> Boost quiet and whispered speech automatically</label>
+        <label class="field">Whisper model <select name="model" id="model"></select></label>
+        <label class="field">Processing device
+          <select name="device"><option value="auto">Automatic (NVIDIA if available)</option><option value="cpu">CPU</option></select>
+        </label>
+        <p class="muted">Whisper loads when you start dictating and leaves memory after 3 idle minutes. Dictation language is English. Base is the fastest and lightest; Small is more accurate.</p>
+      </div>
+      <div class="panel" style="margin-top:16px">
+        <h2>Resources</h2>
+        <dl class="usage">
+          <dt>App memory</dt><dd id="usage-memory">…</dd>
+          <dt>Whisper</dt><dd id="usage-engine">…</dd>
+        </dl>
+        <p class="muted">App memory excludes this window, which is closed completely when you close it.</p>
+      </div>
+      <div class="panel" style="margin-top:16px">
+        <h2>Global shortcuts</h2>
+        <label class="field">Hold to talk <select name="hold" id="hold"></select></label>
+        <label class="field">Hands-free <select name="toggle" id="toggle"></select></label>
+        <label class="check"><input type="checkbox" name="ctrl_windows_hold"> Also hold Ctrl + Windows to talk</label>
+      </div>
+      <div class="panel" style="margin-top:16px">
+        <h2>Transcripts</h2>
+        <label class="check"><input type="checkbox" name="auto_paste"> Paste automatically into the app I started in</label>
+        <label class="check"><input type="checkbox" name="remote_typing"> Type with keyboard instead of paste (Chrome Remote Desktop)</label>
+        <label class="check"><input type="checkbox" name="keep_history"> Save new transcripts in local history</label>
+        <label class="check"><input type="checkbox" name="clean_fillers"> Remove ‘um’ and ‘uh’</label>
+        <label class="check"><input type="checkbox" name="spoken_breaks"> Turn ‘new line’ and ‘new paragraph’ into line breaks</label>
+        <label class="check"><input type="checkbox" name="show_indicator"> Show a recording indicator over other apps</label>
+        <p class="muted">Remote typing needs matching keyboard layouts on both PCs. Line breaks use Shift + Enter. Press Esc to stop typing.</p>
+      </div>
+      <div class="footer">
+        <p class="feedback spacer" id="settings-feedback" role="status" aria-live="polite"></p>
+        <button type="submit" class="action primary" id="apply">Apply settings</button>
+      </div>
+    </form>
+  </section>
+</main>
+
+<dialog id="confirm-clear" aria-labelledby="confirm-clear-title">
+  <h1 id="confirm-clear-title">Clear history?</h1>
+  <p class="muted">Delete all saved transcripts and their recordings from this PC?</p>
+  <form method="dialog">
+    <button class="action" value="keep" autofocus>Keep</button>
+    <button class="action primary" value="clear">Clear history</button>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const send = (message) => window.ipc.postMessage(JSON.stringify(message));
+const state = { phase: "ready", latest: "", rows: [], selected: null, levels: [] };
+
+// Pages
+const pages = [...document.querySelectorAll("nav button")];
+function showPage(name) {
+  for (const button of pages) {
+    const current = button.dataset.page === name;
+    button.toggleAttribute("aria-current", current);
+    if (current) button.setAttribute("aria-current", "page");
+    $(button.dataset.page).hidden = !current;
+  }
+  if (name === "settings") send({ type: "usage" });
+}
+for (const button of pages) button.addEventListener("click", () => showPage(button.dataset.page));
+
+// Waveform: 45 bars, driven by level messages while recording and by CSS while transcribing.
+const BARS = 45;
+const wave = $("wave");
+for (let index = 0; index < BARS; index++) {
+  const bar = document.createElement("i");
+  bar.style.setProperty("--i", index);
+  wave.append(bar);
+}
+const envelope = (index) => Math.sin(Math.PI * (index + 1) / (BARS + 1)) ** 0.75;
+function drawIdle() {
+  [...wave.children].forEach((bar, index) => {
+    const pattern = 0.3 + 0.7 * Math.abs(Math.sin(index * 0.42) * Math.cos(index * 0.16));
+    bar.style.height = `${4 + pattern * envelope(index) * 48}px`;
+  });
+}
+function drawLevel(level) {
+  state.levels = [...state.levels.slice(-(BARS - 1)), level];
+  const offset = BARS - state.levels.length;
+  [...wave.children].forEach((bar, index) => {
+    const value = index >= offset ? state.levels[index - offset] : 0;
+    bar.style.height = `${4 + value * 72 * envelope(index)}px`;
+  });
+}
+
+// Dictation
+$("record").addEventListener("click", () => send({ type: "record" }));
+$("cancel").addEventListener("click", () => send({ type: "cancel" }));
+$("copy-latest").addEventListener("click", () => send({ type: "copy", text: state.latest }));
+
+// History
+function renderHistory() {
+  const entries = $("entries");
+  entries.replaceChildren();
+  const format = new Intl.DateTimeFormat(undefined, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  for (const row of state.rows) {
+    const label = document.createElement("label");
+    const input = Object.assign(document.createElement("input"), { type: "radio", name: "entry", value: row.id });
+    const time = document.createElement("time");
+    time.dateTime = row.created_at;
+    time.textContent = format.format(new Date(row.created_at));
+    const snippet = document.createElement("span");
+    snippet.textContent = row.body.split(/\s+/).join(" ");
+    label.append(input, time, snippet);
+    input.addEventListener("change", () => selectEntry(row.id));
+    entries.append(label);
+  }
+  const keep = state.rows.some((row) => row.id === state.selected) ? state.selected : state.rows[0]?.id ?? null;
+  selectEntry(keep);
+  $("clear").disabled = state.rows.length === 0;
+}
+function selectEntry(id) {
+  state.selected = id;
+  const row = state.rows.find((item) => item.id === id);
+  $("history-preview").textContent = row ? row.body : "";
+  const input = document.querySelector(`#entries input[value="${id}"]`);
+  if (input) input.checked = true;
+  for (const button of ["delete", "again", "copy-selected"]) $(button).disabled = !row || (button === "again" && state.phase !== "ready");
+}
+$("delete").addEventListener("click", () => state.selected !== null && send({ type: "delete", id: state.selected }));
+$("again").addEventListener("click", () => state.selected !== null && send({ type: "again", id: state.selected }));
+$("copy-selected").addEventListener("click", () => send({ type: "copy", text: $("history-preview").textContent }));
+$("confirm-clear").addEventListener("close", (event) => {
+  if (event.target.returnValue === "clear") send({ type: "clear" });
+  event.target.returnValue = "";
+});
+
+// Dictionary
+$("save-vocabulary").addEventListener("click", () => send({ type: "vocabulary", text: $("vocabulary").value }));
+$("vocabulary").addEventListener("input", () => { $("dictionary-status").textContent = ""; });
+
+// Settings
+const form = $("settings-form");
+function fillSelect(select, options, value) {
+  select.replaceChildren(...options.map(([key, name]) => new Option(name, key)));
+  select.value = value;
+}
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const values = {};
+  for (const element of form.elements) {
+    if (!element.name) continue;
+    values[element.name] = element.type === "checkbox" ? element.checked : element.value;
+  }
+  send({ type: "settings", values });
+});
+
+function setFeedback(element, message, error) {
+  element.textContent = message;
+  element.classList.toggle("error", Boolean(error));
+}
+
+window.receive = (message) => {
+  switch (message.type) {
+    case "init": {
+      const settings = message.settings;
+      fillSelect($("microphone"), [["", "Windows default input"], ...message.microphones.map((name) => [name, name])], settings.microphone);
+      fillSelect($("model"), message.models, settings.model);
+      fillSelect($("hold"), [[message.mouse4, message.mouse4], ["", "Disabled"], ...message.chords], settings.hold);
+      fillSelect($("toggle"), [["", "Disabled"], ...message.chords], settings.toggle);
+      for (const element of form.elements) {
+        if (!element.name) continue;
+        if (element.type === "checkbox") element.checked = Boolean(settings[element.name]);
+        else if (element.tagName !== "SELECT" || element.options.length === 0) element.value = settings[element.name];
+      }
+      form.elements.device.value = settings.device;
+      $("vocabulary").value = settings.vocabulary;
+      $("again").title = `Run the stored recording through Whisper again. Recordings are kept for ${message.retention} days.`;
+      break;
+    }
+    case "state": {
+      state.phase = message.phase;
+      $("status").textContent = message.status;
+      $("state-title").textContent = message.title;
+      $("state-details").textContent = message.details;
+      $("record").textContent = message.phase === "recording" ? "Stop & transcribe" : "Start dictation";
+      $("record").disabled = message.phase === "processing";
+      $("cancel").hidden = message.phase === "ready";
+      $("apply").disabled = message.phase !== "ready";
+      wave.className = `wave ${message.phase}`;
+      if (message.phase !== "recording") state.levels = [];
+      if (message.phase === "ready") drawIdle();
+      if (message.phase === "processing") [...wave.children].forEach((bar) => { bar.style.height = ""; });
+      selectEntry(state.selected);
+      break;
+    }
+    case "level": drawLevel(message.value); break;
+    case "latest":
+      state.latest = message.text;
+      $("latest").textContent = message.text;
+      $("copy-latest").disabled = !message.text;
+      break;
+    case "history": state.rows = message.rows; renderHistory(); break;
+    case "shortcuts":
+      $("hold-shortcut").textContent = message.hold;
+      $("toggle-shortcut").textContent = message.toggle;
+      break;
+    case "feedback":
+      setFeedback($("feedback"), message.message, message.error);
+      for (const mirror of document.querySelectorAll("[data-mirror]")) setFeedback(mirror, message.message, message.error);
+      if (message.settings) setFeedback($("settings-feedback"), message.message, message.error);
+      break;
+    case "dictionary": $("dictionary-status").textContent = message.message; break;
+    case "usage":
+      $("usage-memory").textContent = message.memory;
+      $("usage-engine").textContent = message.engine;
+      break;
+  }
+};
+
+drawIdle();
+send({ type: "ready" });
+</script>
+</body>
+</html>
