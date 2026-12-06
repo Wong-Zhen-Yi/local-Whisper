@@ -127,8 +127,8 @@ pub struct Typer {
 }
 
 impl Typer {
-    pub fn new(batches: &[Vec<KeyEvent>]) -> Typer {
-        Typer { batches: batches.to_vec(), position: 0 }
+    pub fn new(batches: Vec<Vec<KeyEvent>>) -> Typer {
+        Typer { batches, position: 0 }
     }
 
     /// Type the next character. Returns None while there is more, or the outcome when finished.

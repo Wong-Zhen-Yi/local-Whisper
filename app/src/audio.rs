@@ -11,11 +11,11 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
-use whisper_flow::recordings::WavWriter;
+use whisper_flow::recordings::{PendingRecording, WavWriter};
 
 /// A finished capture: the WAV file and its length.
 pub struct Recorded {
-    pub path: PathBuf,
+    pub audio: PendingRecording,
     pub seconds: f64,
 }
 
@@ -126,7 +126,7 @@ fn record(
                     overflow.store(true, Ordering::SeqCst);
                 }
             },
-            move |_| failed.store(true, Ordering::SeqCst),
+            move |error| report_stream_error(&failed, error),
             None,
         )
     }
@@ -187,5 +187,26 @@ fn record(
     }
     let seconds = writer.seconds();
     let path = writer.finish().map_err(|error| format!("The recording could not be saved: {error}"))?;
-    Ok(Recorded { path, seconds })
+    Ok(Recorded { audio: PendingRecording::new(path), seconds })
+}
+
+fn report_stream_error(failed: &AtomicBool, error: cpal::Error) {
+    // WASAPI keeps delivering audio after a buffer discontinuity.
+    if error.kind() != cpal::ErrorKind::Xrun {
+        failed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wasapi_discontinuity_keeps_capture_running() {
+        let failed = AtomicBool::new(false);
+        report_stream_error(&failed, cpal::ErrorKind::Xrun.into());
+        assert!(!failed.load(Ordering::SeqCst));
+        report_stream_error(&failed, cpal::ErrorKind::DeviceNotAvailable.into());
+        assert!(failed.load(Ordering::SeqCst));
+    }
 }

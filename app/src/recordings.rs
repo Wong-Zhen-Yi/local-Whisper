@@ -10,6 +10,67 @@ pub const RETENTION_DAYS: u64 = 30;
 pub const RETENTION: Duration = Duration::from_secs(RETENTION_DAYS * 86_400);
 const HEADER: usize = 44;
 
+/// Audio owned by the current dictation until its history entry has been saved.
+pub struct PendingRecording {
+    path: PathBuf,
+    saved: bool,
+}
+
+impl PendingRecording {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, saved: false }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn move_to(&mut self, directory: &Path) -> io::Result<String> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("Invalid recording name"))?
+            .to_owned();
+        let path = directory.join(&name);
+        fs::rename(&self.path, &path)?;
+        self.path = path;
+        Ok(name)
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.saved = true;
+    }
+}
+
+impl Drop for PendingRecording {
+    fn drop(&mut self) {
+        if !self.saved {
+            remove(&self.path);
+        }
+    }
+}
+
+pub(crate) fn remove(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        crate::log::warn(&format!("Could not remove the recording {}: {error}", path.display()));
+    }
+}
+
+/// Discard unfinished audio left by an interrupted session.
+pub fn purge_pending(directory: &Path) {
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if matches!(path.extension().and_then(|extension| extension.to_str()), Some("tmp" | "wav")) {
+                remove(&path);
+            }
+        }
+    }
+}
+
 /// Streams captured samples to `<stem>.tmp`, then renames it to `<stem>.wav` once the header is final,
 /// so an interrupted recording never looks like a finished one.
 pub struct WavWriter {

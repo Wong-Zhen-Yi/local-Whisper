@@ -83,7 +83,7 @@ pub fn layout_of(window: HWND) -> HKL {
 
 /// Put `text` on the clipboard, marked so Windows clipboard history and cloud sync skip it.
 pub fn set_clipboard(owner: HWND, text: &str) -> bool {
-    let units: Vec<u16> = wide(text);
+    let units = clipboard_units(text);
     // SAFETY: memory handed to SetClipboardData belongs to the clipboard afterwards; on failure it is
     // freed here. The clipboard is always closed once opened.
     unsafe {
@@ -107,6 +107,16 @@ pub fn set_clipboard(owner: HWND, text: &str) -> bool {
         }
         CloseClipboard();
         ok
+    }
+}
+
+fn clipboard_units(text: &str) -> Vec<u16> {
+    if text.contains('\r') {
+        wide(&text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"))
+    } else if text.contains('\n') {
+        wide(&text.replace('\n', "\r\n"))
+    } else {
+        wide(text)
     }
 }
 
@@ -185,4 +195,16 @@ pub fn recording_stem() -> String {
         "{:04}{:02}{:02}-{:02}{:02}{:02}-{:08x}",
         time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond, noise
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clipboard_units;
+
+    #[test]
+    fn clipboard_text_uses_windows_line_endings_and_a_terminator() {
+        let input = "First\nSecond\r\nThird\rFourth";
+        let expected: Vec<_> = "First\r\nSecond\r\nThird\r\nFourth\0".encode_utf16().collect();
+        assert_eq!(clipboard_units(input), expected);
+    }
 }

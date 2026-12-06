@@ -21,6 +21,7 @@ import socket
 import struct
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,9 +62,10 @@ def open_wav(stream):
                 raise ValueError("The request audio must be 16-bit mono PCM.")
 
 
+@contextmanager
 def open_request(payload):
     """Split a request into settings and the recording, read from the WAV after the header line or from
-    the file the header names in `audio`. The caller closes `recording.stream`."""
+    the file the header names in `audio`."""
     line, separator, wav = payload.partition(b"\n")
     if not separator:
         raise ValueError("The request has no header line.")
@@ -71,42 +73,31 @@ def open_request(payload):
     if header.get("version") != 1:
         raise ValueError("Unsupported request version.")
     values = {**DEFAULTS, **{key: value for key, value in header.get("settings", {}).items() if key in DEFAULTS}}
-    stream = open(header["audio"], "rb") if header.get("audio") else io.BytesIO(wav)  # noqa: SIM115
-    try:
+    with (open(header["audio"], "rb") if header.get("audio") else io.BytesIO(wav)) as stream:
         rate, frames = open_wav(stream)
-    except Exception:
-        stream.close()
-        raise
-    # The recording shape transcription.py reads.
-    return SimpleNamespace(**values), SimpleNamespace(stream=stream, sample_rate=rate, frames=frames)
+        yield SimpleNamespace(**values), SimpleNamespace(stream=stream, sample_rate=rate, frames=frames)
 
 
-class Engine:
-    def __init__(self):
-        from .transcription import Transcriber
+def new_transcriber():
+    from .transcription import Transcriber
 
-        self.transcriber = Transcriber(cache_dir())
-        self.lock = threading.Lock()
-
-    def handle(self, payload):
-        settings, recording = open_request(payload)
-        with recording.stream, self.lock:
-            text, backend = self.transcriber.transcribe(recording, settings, threading.Event())
-        return {"text": text, "backend": backend or "Unknown", "host": socket.gethostname()}
+    return Transcriber(cache_dir())
 
 
-def read_payload():
-    payload = sys.stdin.buffer.read(MAX_PAYLOAD + 1)
-    if len(payload) > MAX_PAYLOAD:
-        raise ValueError("The dictation payload is too large.")
-    open_request(payload)[1].stream.close()  # Reject a malformed request before waking the model.
-    return payload
+def transcribe_request(payload, transcriber=None):
+    with open_request(payload) as (settings, recording):
+        if transcriber is None:
+            transcriber = new_transcriber()
+        text, backend = transcriber.transcribe(recording, settings, threading.Event())
+    return {"text": text, "backend": backend or "Unknown", "host": socket.gethostname()}
 
 
 def once():
     """Transcribe one request in this process, then exit and free the model."""
-    payload = read_payload()
-    reply = Engine().handle(payload)
+    payload = sys.stdin.buffer.read(MAX_PAYLOAD + 1)
+    if len(payload) > MAX_PAYLOAD:
+        raise ValueError("The dictation payload is too large.")
+    reply = transcribe_request(payload)
     sys.stdout.write(json.dumps(reply))
     sys.stdout.flush()
 
@@ -130,9 +121,9 @@ def serve_stdio(model, device):
     replies = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
-    engine = Engine()
+    transcriber = new_transcriber()
     try:
-        engine.transcriber.load(model, device)
+        transcriber.load(model, device)
     except Exception:
         # The first request loads again and reports the problem.
         LOG.exception("Whisper could not load ahead of the first request.")
@@ -147,7 +138,7 @@ def serve_stdio(model, device):
         if payload is None:
             return
         try:
-            reply = engine.handle(payload)
+            reply = transcribe_request(payload, transcriber)
         except Exception as error:
             LOG.exception("Dictation request failed.")
             reply = {"error": str(error) or type(error).__name__}

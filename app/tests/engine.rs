@@ -5,8 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use whisper_flow::engine::{
-    Command, Engine, Error, Output, RunError, Runner, Setup, frame, header, parse_reply, prepare, request,
-    worker_command,
+    Command, Engine, Error, Output, RunError, Runner, Setup, frame, parse_reply, prepare, request, worker_command,
 };
 use whisper_flow::settings::Settings;
 
@@ -54,7 +53,8 @@ fn repo() -> (tempfile::TempDir, Setup) {
 #[test]
 fn header_carries_only_the_settings_whisper_uses() {
     let settings = Settings { vocabulary: "Yeti Orb".into(), microphone: "secret mic".into(), ..Settings::default() };
-    let value: serde_json::Value = serde_json::from_str(&header(&settings)).unwrap();
+    let wav = tempfile::NamedTempFile::new().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&request(&settings, wav.path()).unwrap()).unwrap();
     assert_eq!(value["version"], 1);
     let mut keys: Vec<_> = value["settings"].as_object().unwrap().keys().cloned().collect();
     keys.sort();

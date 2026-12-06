@@ -5,10 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::recordings::{self, PendingRecording};
 
 const FILE: &str = "history.sqlite3";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Transcript {
     pub id: i64,
     /// UTC, such as `2026-12-04T09:15:00Z`.
@@ -53,6 +56,20 @@ impl History {
         Ok(())
     }
 
+    pub fn add_recording(&self, body: &str, mut audio: PendingRecording) -> Result<(), Box<dyn std::error::Error>> {
+        let name = audio.move_to(&self.recordings)?;
+        self.add(body, Some(&name))?;
+        audio.keep();
+        Ok(())
+    }
+
+    pub fn latest(&self) -> rusqlite::Result<Option<String>> {
+        if !self.directory.join(FILE).exists() {
+            return Ok(None);
+        }
+        self.open()?.query_row("SELECT body FROM transcripts ORDER BY id DESC LIMIT 1", [], |row| row.get(0)).optional()
+    }
+
     /// Every transcript, newest first.
     pub fn transcripts(&self) -> rusqlite::Result<Vec<Transcript>> {
         if !self.directory.join(FILE).exists() {
@@ -81,7 +98,7 @@ impl History {
         let audio = self.recording(id)?;
         self.open()?.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
         if let Some(audio) = audio {
-            remove_recording(&audio);
+            recordings::remove(&audio);
         }
         Ok(())
     }
@@ -91,22 +108,10 @@ impl History {
         if let Ok(entries) = fs::read_dir(&self.recordings) {
             for entry in entries.flatten() {
                 if entry.path().extension().is_some_and(|extension| extension == "wav") {
-                    remove_recording(&entry.path());
+                    recordings::remove(&entry.path());
                 }
             }
         }
         Ok(())
-    }
-}
-
-/// Delete a stored recording. A file Windows keeps open is left for the 30-day purge.
-pub fn remove_recording(path: &Path) {
-    if let Err(error) = fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::log::warn(&format!(
-            "Could not delete the recording {} now; it expires with the others.",
-            path.display()
-        ));
     }
 }

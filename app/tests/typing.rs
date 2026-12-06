@@ -54,7 +54,7 @@ fn successive_transcripts_send_current_text_without_paste() {
     let keyboard = us();
     for text in ["Old words.", "Fresh speech: ABC xyz 123!? @#$%&*()_+-=[]{};:'\",./<>\\|`~\nNext line."] {
         let mut target = Target::default();
-        let mut typer = Typer::new(&Keys::plan(text, &keyboard, false).unwrap());
+        let mut typer = Typer::new(Keys::plan(text, &keyboard, false).unwrap());
         assert_eq!(type_all(&mut typer, &mut target), Ok(()));
         assert_eq!(target.sent.len(), text.chars().count());
         // Every character goes out as physical scan codes. Ctrl and Alt never appear, so neither a
@@ -71,7 +71,7 @@ fn successive_transcripts_send_current_text_without_paste() {
 #[test]
 fn caps_lock_preserves_case() {
     let mut target = Target::default();
-    let mut typer = Typer::new(&Keys::plan("Aa!", &us(), true).unwrap());
+    let mut typer = Typer::new(Keys::plan("Aa!", &us(), true).unwrap());
     assert_eq!(type_all(&mut typer, &mut target), Ok(()));
     assert_eq!(keys(&target.sent[0]), [0x41, 0x41]);
     assert_eq!(keys(&target.sent[1]), [0xA0, 0x41, 0x41, 0xA0]);
@@ -88,7 +88,7 @@ fn unsupported_text_is_rejected_before_any_input() {
 #[test]
 fn focus_change_stops_mid_transcript() {
     let mut target = Target::default();
-    let mut typer = Typer::new(&Keys::plan("abc", &us(), false).unwrap());
+    let mut typer = Typer::new(Keys::plan("abc", &us(), false).unwrap());
     assert_eq!(typer.step(&mut target), None);
     target.focus_moved = true;
     assert_eq!(typer.step(&mut target), Some(Err(Stop::Focus)));
@@ -98,7 +98,7 @@ fn focus_change_stops_mid_transcript() {
 #[test]
 fn modifier_stops_input() {
     let mut target = Target { modifiers: true, ..Target::default() };
-    let mut typer = Typer::new(&Keys::plan("abc", &us(), false).unwrap());
+    let mut typer = Typer::new(Keys::plan("abc", &us(), false).unwrap());
     assert_eq!(typer.step(&mut target), Some(Err(Stop::Modifiers)));
     assert!(target.sent.is_empty());
 }
@@ -106,7 +106,7 @@ fn modifier_stops_input() {
 #[test]
 fn caps_or_layout_change_stops_input() {
     let mut target = Target { layout_changed: true, ..Target::default() };
-    let mut typer = Typer::new(&Keys::plan("abc", &us(), false).unwrap());
+    let mut typer = Typer::new(Keys::plan("abc", &us(), false).unwrap());
     assert_eq!(typer.step(&mut target), Some(Err(Stop::Layout)));
     assert!(target.sent.is_empty());
 }
@@ -114,7 +114,7 @@ fn caps_or_layout_change_stops_input() {
 #[test]
 fn partial_input_releases_our_held_keys() {
     let mut target = Target { accept: vec![2, 2], ..Target::default() };
-    let mut typer = Typer::new(&Keys::plan("A", &us(), false).unwrap());
+    let mut typer = Typer::new(Keys::plan("A", &us(), false).unwrap());
     assert_eq!(typer.step(&mut target), Some(Err(Stop::Input)));
     let cleanup = &target.sent[1];
     assert_eq!(keys(cleanup), [0x41, 0xA0]);

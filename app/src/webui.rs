@@ -12,12 +12,12 @@ use std::ptr::{null, null_mut};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use serde_json::Value;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, UpdateWindow};
+use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, UpdateWindow};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IMAGE_ICON, IsIconic, LR_DEFAULTSIZE,
-    LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassExW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, WM_CLOSE, WM_GETMINMAXINFO, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IsIconic, LoadCursorW, LoadIconW,
+    MINMAXINFO, PostMessageW, RegisterClassExW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    WM_GETMINMAXINFO, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -53,6 +53,7 @@ impl Drop for Ui {
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    static REGISTERED: Cell<bool> = const { Cell::new(false) };
     /// The window while WebView2 starts. Starting pumps messages, so a second open or a close can
     /// arrive before `UI` is set.
     static OPENING: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -66,7 +67,7 @@ pub fn is_open() -> bool {
 
 /// Open the window, or bring it forward when it is already open. `main` receives `WM_UI_CLOSED` when the
 /// user closes it, and `on_message` gets each message the page sends.
-pub fn open(main: HWND, data: &Path, on_message: impl Fn(String) + 'static) -> Result<(), String> {
+pub fn open(data: &Path, on_message: impl Fn(String) + 'static) -> Result<(), String> {
     let opening = Some(OPENING.get()).filter(|window| !window.is_null());
     if let Some(window) = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window)).or(opening) {
         // SAFETY: our own window.
@@ -82,19 +83,25 @@ pub fn open(main: HWND, data: &Path, on_message: impl Fn(String) + 'static) -> R
     let title = wide("Whisper flow");
     // SAFETY: strings outlive the calls; the window procedure is a plain function.
     let window = unsafe {
-        let icon = LoadImageW(win::instance(), 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
-        let info = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(procedure),
-            hInstance: win::instance(),
-            hIcon: icon,
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            // The page background, so the window never flashes white while WebView2 starts.
-            hbrBackground: CreateSolidBrush(0x001c_1311),
-            lpszClassName: class.as_ptr(),
-            ..std::mem::zeroed()
-        };
-        RegisterClassExW(&info);
+        if !REGISTERED.get() {
+            // Match the page background while WebView2 starts.
+            let brush = CreateSolidBrush(0x001c_1311);
+            let info = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(procedure),
+                hInstance: win::instance(),
+                hIcon: LoadIconW(win::instance(), 1 as _),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: brush,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            if RegisterClassExW(&info) == 0 {
+                DeleteObject(brush);
+                return Err("The window class could not be registered.".into());
+            }
+            REGISTERED.set(true);
+        }
         let scale = GetDpiForSystem() as i32;
         CreateWindowExW(
             0,
@@ -114,7 +121,6 @@ pub fn open(main: HWND, data: &Path, on_message: impl Fn(String) + 'static) -> R
     if window.is_null() {
         return Err("The window could not be created.".into());
     }
-    let _ = main;
     // SAFETY: our own window.
     unsafe {
         ShowWindow(window, SW_SHOW);

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,10 +13,10 @@ use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use whisper_flow::engine::{self, Engine, ProcessRunner, Setup, Transcription};
-use whisper_flow::history::{History, remove_recording};
-use whisper_flow::recordings::{self, RETENTION_DAYS};
+use whisper_flow::history::{History, Transcript};
+use whisper_flow::recordings::{self, PendingRecording, RETENTION_DAYS};
 use whisper_flow::settings::{self, CTRL_WINDOWS, MODELS, MOUSE4, Settings};
-use whisper_flow::typing::{Keys, Stop, Typer, TypingTarget, Win32Keyboard, send_input};
+use whisper_flow::typing::{Keys, Stop, Typer, TypingTarget, Win32Keyboard, send_batch, send_input};
 
 use crate::audio::{self, Capture, Recorded};
 use crate::hotkeys::{Action, CHORDS, Hotkeys};
@@ -35,9 +35,33 @@ const IDLE_MILLISECONDS: u32 = 3 * 60 * 1000;
 /// Work finished on another thread.
 pub enum Event {
     Recorded(Result<Recorded, String>),
-    Transcribed { job: u64, result: Result<Transcription, engine::Error>, audio: Option<PathBuf>, again: Option<i64> },
+    Transcribed(TranscriptionJob, Result<Transcription, engine::Error>),
+    StoredAudio(i64, Option<PathBuf>),
+    Saved { copied: bool, inserted: bool, typing_error: Option<&'static str>, saved: bool },
+    Updated(String, rusqlite::Result<bool>),
+    History(Vec<Transcript>),
+    Latest(String),
+    HistoryChanged { latest: String, error: Option<&'static str> },
+    Usage,
+    Quit,
     Page(String),
 }
+
+pub enum TranscriptionJob {
+    Dictation(PendingRecording),
+    Again(i64, PathBuf),
+}
+
+impl TranscriptionJob {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Dictation(audio) => audio.path(),
+            Self::Again(_, path) => path,
+        }
+    }
+}
+
+type HistoryTask = Box<dyn FnOnce(&History) + Send>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase {
@@ -86,7 +110,8 @@ pub struct App {
     repo: PathBuf,
     pub settings: Settings,
     source: Settings,
-    history: History,
+    recordings: PathBuf,
+    history: mpsc::Sender<HistoryTask>,
     phase: Phase,
     mode: Mode,
     hold_action: Option<Action>,
@@ -94,19 +119,18 @@ pub struct App {
     capture: Option<Capture>,
     cancel: Arc<AtomicBool>,
     started: Instant,
-    job: u64,
     /// Whisper in its own process, shared with the transcription threads.
     engine: Arc<Mutex<Engine>>,
     backend: String,
     latest: String,
     pending_paste: Option<(String, Instant)>,
-    pending_audio: Option<String>,
+    pending_audio: Option<PendingRecording>,
     typing: Option<Typing>,
     overlay: Overlay,
     overlay_point: POINT,
     hotkeys: Hotkeys,
     pub deferred: Vec<Deferred>,
-    pub closing: bool,
+    closing: bool,
     feedback: (String, bool),
     ticks: u32,
 }
@@ -115,19 +139,27 @@ impl App {
     pub fn new(main: HWND, data: PathBuf, repo: PathBuf) -> App {
         let settings = settings::load(&data);
         let history = History::new(&data);
-        recordings::purge(history.recordings(), SystemTime::now());
-        let latest = if settings.keep_history {
-            history.transcripts().ok().and_then(|rows| rows.into_iter().next()).map(|row| row.body).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let recordings = history.recordings().to_path_buf();
+        recordings::purge_pending(&recordings.join("pending"));
+        let (history_tasks, tasks) = mpsc::channel::<HistoryTask>();
+        let keep_history = settings.keep_history;
+        thread::spawn(move || {
+            recordings::purge(history.recordings(), SystemTime::now());
+            if keep_history {
+                post_event(Event::Latest(history.latest().ok().flatten().unwrap_or_default()));
+            }
+            for task in tasks {
+                task(&history);
+            }
+        });
         let mut app = App {
             main,
             data: data.clone(),
             repo,
             source: settings.clone(),
             settings,
-            history,
+            recordings,
+            history: history_tasks,
             phase: Phase::Ready,
             mode: Mode::Button,
             hold_action: None,
@@ -135,10 +167,9 @@ impl App {
             capture: None,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
-            job: 0,
             engine: Arc::new(Mutex::new(Engine::new(Some(data.join("whisper.log"))))),
             backend: String::new(),
-            latest,
+            latest: String::new(),
             pending_paste: None,
             pending_audio: None,
             typing: None,
@@ -172,6 +203,10 @@ impl App {
 
     pub fn data_dir(&self) -> PathBuf {
         self.data.clone()
+    }
+
+    fn history_task(&self, task: impl FnOnce(&History) + Send + 'static) {
+        self.history.send(Box::new(task)).expect("history thread is running");
     }
 
     // ---- Shortcuts ----------------------------------------------------------------------------
@@ -218,6 +253,9 @@ impl App {
     // ---- Recording ----------------------------------------------------------------------------
 
     fn start_recording(&mut self, action: Option<Action>) {
+        if self.closing {
+            return;
+        }
         self.timer_stop(TIMER_NOTICE);
         self.overlay.hide();
         self.hold_action = action.filter(|action| matches!(action, Action::Hold | Action::HoldCtrlWindows));
@@ -240,7 +278,7 @@ impl App {
         self.set_phase(Phase::Recording);
         self.capture = Some(Capture::start(
             self.source.microphone.clone(),
-            self.history.recordings().to_path_buf(),
+            self.recordings.join("pending"),
             win::recording_stem(),
             move |result| post_event(Event::Recorded(result)),
         ));
@@ -249,17 +287,21 @@ impl App {
 
     /// Start Whisper loading while the user speaks, so it is ready when the recording ends. Setup that
     /// needs installing waits for the transcription, which reports its progress and failures.
-    fn warm_up(&mut self) {
-        let Some(python) = Setup::discover(&self.repo).ready() else {
-            return;
-        };
-        let launch = engine::worker_command(&python, &self.repo, &self.source);
-        let Ok(mut engine) = self.engine.try_lock() else {
-            return;
-        };
-        if let Err(error) = engine.start(&launch) {
-            whisper_flow::log::warn(&format!("Whisper could not start ahead of the transcription: {error}"));
-        }
+    fn warm_up(&self) {
+        let (repo, settings, cancel, engine) =
+            (self.repo.clone(), self.source.clone(), self.cancel.clone(), self.engine.clone());
+        thread::spawn(move || {
+            let Some(python) = Setup::discover(&repo).ready() else { return };
+            if let Ok(mut engine) = engine.try_lock()
+                && !cancel.load(Ordering::SeqCst)
+            {
+                let launch = engine::worker_command(&python, &repo, &settings);
+                if let Err(error) = engine.start(&launch) {
+                    whisper_flow::log::warn(&format!("Whisper could not start ahead of the transcription: {error}"));
+                }
+            }
+            post_event(Event::Usage);
+        });
     }
 
     fn stop_recording(&mut self) {
@@ -278,10 +320,16 @@ impl App {
             capture.stop();
         }
         if self.pending_paste.take().is_some() {
-            self.discard_audio();
+            self.pending_audio = None;
             self.finish("Dictation canceled.", false, "");
         } else if self.typing.is_some() {
-            self.typing_finished(Err(Stop::Input), true);
+            if self.closing {
+                self.typing = None;
+                self.pending_audio = None;
+                self.finish("Dictation canceled.", false, "");
+            } else {
+                self.typing_finished(Err(Stop::Input), true);
+            }
         } else {
             // The transcription sees the flag and stops Whisper's process.
             self.set_feedback("Canceling dictation…", false, false);
@@ -320,23 +368,18 @@ impl App {
 
     fn on_recorded(&mut self, result: Result<Recorded, String>) {
         self.capture = None;
+        if self.cancel.load(Ordering::SeqCst) {
+            drop(result);
+            return self.finish("Dictation canceled.", false, "");
+        }
         let recorded = match result {
-            Err(error) if self.cancel.load(Ordering::SeqCst) || self.closing => {
-                let _ = error;
-                return self.finish("Dictation canceled.", false, "");
-            }
             Err(error) => {
                 whisper_flow::log::error(&format!("Microphone capture failed: {error}"));
                 return self.finish(&error, true, "");
             }
             Ok(recorded) => recorded,
         };
-        if self.cancel.load(Ordering::SeqCst) || self.closing {
-            remove_recording(&recorded.path);
-            return self.finish("Dictation canceled.", false, "");
-        }
         if recorded.seconds < 0.28 {
-            remove_recording(&recorded.path);
             return self.finish(
                 "No speech captured. Try holding the shortcut a little longer.",
                 false,
@@ -347,66 +390,46 @@ impl App {
             // The microphone stopped by itself (for example, it was unplugged after the last block).
             self.set_phase(Phase::Processing);
         }
-        recordings::purge(self.history.recordings(), SystemTime::now());
-        self.transcribe(recorded.path, None);
+        self.history_task(|history| recordings::purge(history.recordings(), SystemTime::now()));
+        self.transcribe(TranscriptionJob::Dictation(recorded.audio));
     }
 
-    /// Transcribe `audio` on a thread. A re-transcription (`again`) leaves the stored recording alone.
-    fn transcribe(&mut self, audio: PathBuf, again: Option<i64>) {
-        self.job += 1;
-        let job = self.job;
-        let setup = Setup::discover(&self.repo);
+    fn transcribe(&self, job: TranscriptionJob) {
+        let repo = self.repo.clone();
         let (settings, cancel, engine) = (self.source.clone(), self.cancel.clone(), self.engine.clone());
         thread::spawn(move || {
-            let result = transcribe(&setup, &settings, &audio, &engine, &cancel);
-            let audio = if again.is_some() { None } else { Some(audio) };
-            post_event(Event::Transcribed { job, result, audio, again });
+            let result = transcribe(&Setup::discover(&repo), &settings, job.path(), &engine, &cancel);
+            post_event(Event::Transcribed(job, result));
         });
     }
 
-    fn on_transcribed(
-        &mut self,
-        job: u64,
-        result: Result<Transcription, engine::Error>,
-        audio: Option<PathBuf>,
-        again: Option<i64>,
-    ) {
-        if job != self.job {
-            return;
-        }
-        if again.is_some() {
-            return self.on_transcribed_again(again.unwrap_or_default(), result);
-        }
-        self.pending_audio =
-            audio.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
-        if self.cancel.load(Ordering::SeqCst) || self.closing {
-            self.discard_audio();
-            return self.finish("Dictation canceled.", false, "");
+    fn on_transcribed(&mut self, job: TranscriptionJob, result: Result<Transcription, engine::Error>) {
+        let again = matches!(job, TranscriptionJob::Again(..));
+        let label = if again { "Re-transcription" } else { "Transcription" };
+        let canceled = if again { "Re-transcription canceled." } else { "Dictation canceled." };
+        if self.cancel.load(Ordering::SeqCst) {
+            return self.finish(canceled, false, "");
         }
         let transcription = match result {
             Ok(transcription) => transcription,
-            Err(engine::Error::Canceled) => {
-                self.discard_audio();
-                return self.finish("Dictation canceled.", false, "");
-            }
+            Err(engine::Error::Canceled) => return self.finish(canceled, false, ""),
             Err(engine::Error::Failed(reason)) => {
-                whisper_flow::log::error(&format!("Transcription failed: {reason}"));
-                self.discard_audio();
-                return self.finish(&format!("Transcription failed. {reason}"), true, "Transcription failed");
+                whisper_flow::log::error(&format!("{label} failed: {reason}"));
+                let notice = if again { "" } else { "Transcription failed" };
+                return self.finish(&format!("{label} failed. {reason}"), true, notice);
             }
         };
         self.backend = transcription.backend;
-        if transcription.text.is_empty() {
-            self.discard_audio();
-            return self.finish("No speech detected. Check the microphone and try again.", false, "No speech detected");
-        }
-        self.pending_paste = Some((transcription.text, Instant::now() + std::time::Duration::from_millis(800)));
-        self.deliver();
-    }
-
-    fn discard_audio(&mut self) {
-        if let Some(name) = self.pending_audio.take() {
-            remove_recording(&self.history.recordings().join(name));
+        match job {
+            TranscriptionJob::Again(id, _) => self.save_transcribed_again(id, transcription.text),
+            TranscriptionJob::Dictation(_) if transcription.text.is_empty() => {
+                self.finish("No speech detected. Check the microphone and try again.", false, "No speech detected")
+            }
+            TranscriptionJob::Dictation(audio) => {
+                self.pending_audio = Some(audio);
+                self.pending_paste = Some((transcription.text, Instant::now() + Duration::from_millis(800)));
+                self.deliver();
+            }
         }
     }
 
@@ -414,16 +437,16 @@ impl App {
 
     pub fn deliver(&mut self) {
         self.timer_stop(TIMER_DELIVER);
-        let Some((text, deadline)) = self.pending_paste.clone() else {
+        let Some((_, deadline)) = self.pending_paste.as_ref() else {
             return;
         };
         let eligible = self.source.auto_paste && self.target.is_some() && win::focus_target() == self.target;
-        if eligible && win::modifiers_down() && Instant::now() < deadline {
+        if eligible && win::modifiers_down() && Instant::now() < *deadline {
             // Wait for the shortcut's modifier keys to come up, or Ctrl+V becomes another shortcut.
             self.timer_start(TIMER_DELIVER, 30);
             return;
         }
-        self.pending_paste = None;
+        let (text, _) = self.pending_paste.take().expect("pending transcript");
         let copied = win::set_clipboard(self.main, &text);
         let target = self.target.filter(|_| eligible);
         if let Some(target) = target
@@ -433,8 +456,8 @@ impl App {
             let caps_lock = win::caps_lock();
             match Keys::plan(&text, &layout, caps_lock) {
                 Ok(batches) => {
-                    self.typing = Some(Typing { text, copied, typer: Typer::new(&batches), target, layout, caps_lock });
-                    self.show_state_override("Typing transcript", "Keep the text field focused. Press Esc to stop.");
+                    self.typing = Some(Typing { text, copied, typer: Typer::new(batches), target, layout, caps_lock });
+                    self.send_state(Some(("Typing transcript", "Keep the text field focused. Press Esc to stop.")));
                     self.timer_start(TIMER_TYPE, 10);
                 }
                 Err(_) => self.complete_delivery(&text, copied, false, Some("unsupported")),
@@ -472,22 +495,22 @@ impl App {
         self.complete_delivery(&typing.text, typing.copied, error.is_none(), error);
     }
 
-    fn complete_delivery(&mut self, text: &str, copied: bool, inserted: bool, typing_error: Option<&str>) {
-        let mut saved = true;
+    fn complete_delivery(&mut self, text: &str, copied: bool, inserted: bool, typing_error: Option<&'static str>) {
         self.set_latest(text);
+        let audio = self.pending_audio.take();
         if self.source.keep_history {
-            if self.history.add(text, self.pending_audio.as_deref()).is_err() {
-                whisper_flow::log::error("Could not save transcript history.");
-                saved = false;
-                self.discard_audio();
-            } else {
-                self.send_history();
-            }
+            let text = text.to_owned();
+            self.history_task(move |history| {
+                let saved = audio.is_some_and(|audio| history.add_recording(&text, audio).is_ok());
+                post_event(Event::Saved { copied, inserted, typing_error, saved });
+            });
         } else {
-            // With history off, the recording was only kept until Whisper read it.
-            self.discard_audio();
+            drop(audio);
+            self.delivery_finished(copied, inserted, typing_error, true);
         }
-        self.pending_audio = None;
+    }
+
+    fn delivery_finished(&mut self, copied: bool, inserted: bool, typing_error: Option<&str>, saved: bool) {
         let message = delivery_message(copied, inserted, typing_error, self.source.remote_typing, saved);
         let notice = if typing_error.is_some() {
             "Typing stopped"
@@ -505,6 +528,9 @@ impl App {
         self.hotkeys.release(Action::Cancel);
         self.set_phase(Phase::Ready);
         self.set_feedback(message, error, false);
+        if self.closing {
+            return self.stop_after_history();
+        }
         if !notice.is_empty() && self.mode != Mode::Button && self.source.show_indicator {
             self.overlay.update(notice, overlay::Mode::Notice, 0.0, self.overlay_point);
             self.timer_start(TIMER_NOTICE, 1600);
@@ -524,51 +550,47 @@ impl App {
         if self.phase != Phase::Ready {
             return;
         }
-        let audio = self.history.recording(id).ok().flatten();
-        let Some(audio) = audio else {
-            return self.set_feedback(
-                &format!("No stored recording for this transcript. Recordings are kept for {RETENTION_DAYS} days."),
-                true,
-                false,
-            );
-        };
-        if recordings::read(&audio).is_err() {
-            return self.set_feedback("The stored recording could not be read.", true, false);
-        }
         self.mode = Mode::Button;
         self.source = self.settings.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
         self.hotkeys.enable_cancel();
         self.set_phase(Phase::Processing);
-        self.transcribe(audio, Some(id));
+        self.history_task(move |history| post_event(Event::StoredAudio(id, history.recording(id).ok().flatten())));
     }
 
-    fn on_transcribed_again(&mut self, id: i64, result: Result<Transcription, engine::Error>) {
-        if self.cancel.load(Ordering::SeqCst) || self.closing {
+    fn on_stored_audio(&mut self, id: i64, audio: Option<PathBuf>) {
+        if self.cancel.load(Ordering::SeqCst) {
             return self.finish("Re-transcription canceled.", false, "");
         }
-        let transcription = match result {
-            Ok(transcription) => transcription,
-            Err(engine::Error::Canceled) => {
-                return self.finish("Re-transcription canceled.", false, "");
-            }
-            Err(engine::Error::Failed(reason)) => {
-                whisper_flow::log::error(&format!("Re-transcription failed: {reason}"));
-                return self.finish(&format!("Re-transcription failed. {reason}"), true, "");
-            }
+        let Some(audio) = audio else {
+            return self.finish(
+                &format!("No stored recording for this transcript. Recordings are kept for {RETENTION_DAYS} days."),
+                true,
+                "",
+            );
         };
-        self.backend = transcription.backend.clone();
-        if transcription.text.is_empty() {
+        self.transcribe(TranscriptionJob::Again(id, audio));
+    }
+
+    fn save_transcribed_again(&mut self, id: i64, text: String) {
+        if text.is_empty() {
             return self.finish("No speech detected in the stored recording.", true, "");
         }
-        let updated = match self.history.update(id, &transcription.text) {
+        self.history_task(move |history| {
+            let updated = history.update(id, &text);
+            post_event(Event::Updated(text, updated));
+        });
+    }
+
+    fn on_transcript_updated(&mut self, text: String, result: rusqlite::Result<bool>) {
+        let updated = match result {
             Ok(updated) => updated,
             Err(_) => {
                 return self.finish("The new transcript could not be saved to history.", true, "");
             }
         };
         self.send_history();
-        self.set_latest(&transcription.text);
+        self.set_latest(&text);
         let message = if updated {
             format!("Transcribed again on {}. The history entry was updated.", self.backend)
         } else {
@@ -585,17 +607,15 @@ impl App {
     /// Stop Whisper after a quiet spell. A transcription in progress keeps it.
     pub fn idle(&mut self) {
         self.timer_stop(TIMER_IDLE);
-        if self.phase == Phase::Ready
-            && let Ok(mut engine) = self.engine.try_lock()
-        {
-            engine.stop();
+        if self.phase == Phase::Ready {
+            self.unload();
         }
         self.send_usage();
     }
 
     fn unload(&mut self) {
         if let Ok(mut engine) = self.engine.try_lock() {
-            engine.stop();
+            engine.unload();
         }
     }
 
@@ -615,6 +635,7 @@ impl App {
         }
         self.deferred.push(Deferred::Tooltip);
         self.send_state(None);
+        self.send_usage();
     }
 
     /// Title, details and status line for the current phase.
@@ -653,10 +674,6 @@ impl App {
         webui::send(&json!({"type": "state", "phase": phase, "title": title, "details": details, "status": status}));
     }
 
-    fn show_state_override(&mut self, title: &str, details: &str) {
-        self.send_state(Some((title, details)));
-    }
-
     fn set_feedback(&mut self, message: &str, error: bool, settings: bool) {
         self.feedback = (message.to_string(), error);
         webui::send(&json!({"type": "feedback", "message": message, "error": error, "settings": settings}));
@@ -668,17 +685,9 @@ impl App {
     }
 
     fn send_history(&self) {
-        if !webui::is_open() {
-            return;
+        if webui::is_open() {
+            self.history_task(|history| post_event(Event::History(history.transcripts().unwrap_or_default())));
         }
-        let rows: Vec<Value> = self
-            .history
-            .transcripts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| json!({"id": row.id, "created_at": row.created_at, "body": row.body}))
-            .collect();
-        webui::send(&json!({"type": "history", "rows": rows}));
     }
 
     fn send_usage(&self) {
@@ -686,11 +695,13 @@ impl App {
             return;
         }
         // A busy engine is transcribing, so Whisper is loaded.
-        let whisper = match self.engine.try_lock() {
-            Ok(mut engine) => engine.running().then(|| engine.pid()).flatten(),
-            Err(_) => None,
+        let (whisper, loaded) = match self.engine.try_lock() {
+            Ok(engine) => {
+                let pid = engine.pid();
+                (pid, pid.is_some())
+            }
+            Err(_) => (None, true),
         };
-        let loaded = whisper.is_some() || self.engine.try_lock().is_err();
         let engine = if loaded {
             let memory = whisper
                 .and_then(win::process_memory)
@@ -748,6 +759,9 @@ impl App {
     }
 
     fn on_page(&mut self, text: String) {
+        if self.closing {
+            return;
+        }
         let Ok(message) = serde_json::from_str::<Value>(&text) else {
             return;
         };
@@ -790,22 +804,17 @@ impl App {
             }
             "delete" => {
                 if let Some(id) = id {
-                    if self.history.delete(id).is_err() {
-                        self.set_feedback("Couldn’t delete the selected transcript.", true, false);
-                    }
-                    let latest =
-                        self.history.transcripts().ok().and_then(|rows| rows.into_iter().next()).map(|row| row.body);
-                    self.set_latest(&latest.unwrap_or_default());
-                    self.send_history();
+                    self.history_task(move |history| {
+                        let error = history.delete(id).err().map(|_| "Couldn’t delete the selected transcript.");
+                        let latest = history.latest().ok().flatten().unwrap_or_default();
+                        post_event(Event::HistoryChanged { latest, error });
+                    });
                 }
             }
-            "clear" => {
-                if self.history.clear().is_err() {
-                    self.set_feedback("Couldn’t clear local history.", true, false);
-                }
-                self.set_latest("");
-                self.send_history();
-            }
+            "clear" => self.history_task(|history| {
+                let error = history.clear().err().map(|_| "Couldn’t clear local history.");
+                post_event(Event::HistoryChanged { latest: String::new(), error });
+            }),
             "again" => {
                 if let Some(id) = id {
                     self.transcribe_again(id);
@@ -858,7 +867,28 @@ impl App {
     pub fn event(&mut self, event: Event) {
         match event {
             Event::Recorded(result) => self.on_recorded(result),
-            Event::Transcribed { job, result, audio, again } => self.on_transcribed(job, result, audio, again),
+            Event::Transcribed(job, result) => self.on_transcribed(job, result),
+            Event::StoredAudio(id, audio) => self.on_stored_audio(id, audio),
+            Event::Saved { copied, inserted, typing_error, saved } => {
+                if saved {
+                    self.send_history();
+                } else {
+                    whisper_flow::log::error("Could not save transcript history.");
+                }
+                self.delivery_finished(copied, inserted, typing_error, saved);
+            }
+            Event::Updated(text, result) => self.on_transcript_updated(text, result),
+            Event::History(rows) => webui::send(&json!({"type": "history", "rows": rows})),
+            Event::Latest(text) => self.set_latest(&text),
+            Event::HistoryChanged { latest, error } => {
+                if let Some(error) = error {
+                    self.set_feedback(error, true, false);
+                }
+                self.set_latest(&latest);
+                self.send_history();
+            }
+            Event::Usage => self.send_usage(),
+            Event::Quit => self.deferred.push(Deferred::Quit),
             Event::Page(text) => self.on_page(text),
         }
     }
@@ -873,22 +903,33 @@ impl App {
         unsafe { KillTimer(self.main, id) };
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn request_quit(&mut self) {
+        if self.closing {
+            return;
+        }
         self.closing = true;
+        if self.busy() {
+            self.cancel();
+        } else {
+            self.stop_after_history();
+        }
+    }
+
+    fn stop_after_history(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        let engine = self.engine.clone();
+        self.history_task(move |_| {
+            engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stop();
+            post_event(Event::Quit);
+        });
+    }
+
+    pub fn shutdown(&mut self) {
         for timer in [TIMER_TICK, TIMER_DELIVER, TIMER_TYPE, TIMER_NOTICE, TIMER_IDLE] {
             self.timer_stop(timer);
         }
-        if let Some(capture) = &self.capture {
-            capture.stop();
-        }
-        self.typing = None;
         self.overlay.hide();
         self.hotkeys.close();
-        // A transcription thread holding the engine sees the cancel flag and stops Whisper itself.
-        if let Ok(mut engine) = self.engine.try_lock() {
-            engine.stop();
-        }
     }
 }
 
@@ -909,6 +950,11 @@ fn transcribe(
     let seconds = wav.frames / u64::from(wav.sample_rate.max(1));
     let timeout = Duration::from_secs(600 + 3 * seconds);
     let mut engine = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(engine::Error::Canceled);
+    }
+    engine.start(&launch)?;
+    post_event(Event::Usage);
     engine.transcribe(body, &launch, timeout, cancel)
 }
 
@@ -916,8 +962,8 @@ fn paste(target: Target) -> bool {
     if win::focus_target() != Some(target) || win::modifiers_down() {
         return false;
     }
-    let events = Keys::paste(&Win32Keyboard(win::layout_of(target.window)));
-    send_input(&events) == events.len()
+    let layout = Win32Keyboard(win::layout_of(target.window));
+    send_batch(&mut Window(target, layout, win::caps_lock()), &Keys::paste(&layout))
 }
 
 fn delivery_message(copied: bool, inserted: bool, typing_error: Option<&str>, typed: bool, saved: bool) -> String {

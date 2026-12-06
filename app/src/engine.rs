@@ -149,10 +149,10 @@ pub fn which(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?).map(|directory| directory.join(name)).find(|path| path.is_file())
 }
 
-/// The JSON header line: the format version and the settings Whisper uses.
-pub fn header(settings: &Settings) -> String {
+fn header(settings: &Settings, path: &str) -> Value {
     json!({
         "version": 1,
+        "audio": path,
         "settings": {
             "model": settings.model,
             "device": settings.device,
@@ -163,18 +163,15 @@ pub fn header(settings: &Settings) -> String {
             "auto_gain": settings.auto_gain,
         }
     })
-    .to_string()
 }
 
-/// A request body: the header line, then the WAV file.
+/// A request body naming the WAV file in its JSON header line.
 pub fn request(settings: &Settings, wav: &Path) -> io::Result<Vec<u8>> {
     let wav = fs::canonicalize(wav)?;
     let path = wav.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unreadable path"))?;
     // Python opens the plain path, without the `\\?\` prefix canonicalize adds on Windows.
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let mut header: Value = serde_json::from_str(&header(settings)).expect("valid JSON");
-    header["audio"] = Value::from(path);
-    let mut body = header.to_string().into_bytes();
+    let mut body = serde_json::to_vec(&header(settings, path))?;
     body.push(b'\n');
     Ok(body)
 }
@@ -359,10 +356,16 @@ impl Engine {
 
     /// Stop the worker and free the model's memory.
     pub fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.stop();
+        }
+    }
+
+    /// Release the worker on a background thread when called from the UI.
+    pub fn unload(&mut self) {
         if let Some(mut worker) = self.worker.take() {
-            worker.tree.kill();
-            let _ = worker.child.kill();
-            let _ = worker.child.wait();
+            worker.terminate();
+            thread::spawn(move || worker.child.wait());
         }
     }
 
@@ -395,6 +398,18 @@ impl Engine {
             Ok(file) => Stdio::from(file),
             Err(_) => Stdio::null(),
         }
+    }
+}
+
+impl Worker {
+    fn terminate(&mut self) {
+        self.tree.kill();
+        let _ = self.child.kill();
+    }
+
+    fn stop(mut self) {
+        self.terminate();
+        let _ = self.child.wait();
     }
 }
 

@@ -14,13 +14,15 @@ mod overlay;
 mod webui;
 mod win;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -29,12 +31,12 @@ use windows_sys::Win32::UI::Shell::{
     SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::app::{App, Event};
@@ -61,9 +63,11 @@ pub enum Deferred {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static TRAY_ICON: Cell<windows_sys::Win32::UI::WindowsAndMessaging::HICON> = const { Cell::new(null_mut()) };
 }
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
+static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
 
 pub fn main_window() -> HWND {
     MAIN.load(Ordering::SeqCst) as HWND
@@ -71,17 +75,32 @@ pub fn main_window() -> HWND {
 
 /// Hand an event to the UI thread. Safe to call from any thread.
 pub fn post_event(event: Event) {
-    let event = Box::into_raw(Box::new(event));
-    // SAFETY: the box is reclaimed by the window procedure, or here if the post fails.
-    if unsafe { PostMessageW(main_window(), WM_EVENT, 0, event as LPARAM) } == 0 {
-        drop(unsafe { Box::from_raw(event) });
+    let mut events = EVENTS.lock().expect("event queue");
+    let main = main_window();
+    if !main.is_null() {
+        events.push_back(event);
+        // SAFETY: only a wakeup goes in the window message. The queue owns the event.
+        if unsafe { PostMessageW(main, WM_EVENT, 0, 0) } == 0 {
+            let event = events.pop_back();
+            drop(events);
+            drop(event);
+        }
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--quit") {
-        std::process::exit(quit_running_session());
+        let native = quit_running_session();
+        let status = if native == 1 {
+            1
+        } else {
+            match quit_python_session() {
+                0 => native,
+                status => status,
+            }
+        };
+        std::process::exit(status);
     }
     let class = wide(MAIN_CLASS);
     let mutex_name = wide("Local\\WhisperFlow-Session");
@@ -111,7 +130,12 @@ fn main() {
     }
     whisper_flow::log::init(data.join("application.log"));
     std::panic::set_hook(Box::new(|info| whisper_flow::log::error(&format!("Crashed: {info}"))));
-    retire_python_session();
+    if quit_python_session() == 1 {
+        win::error_box(
+            "The previous Whisper flow session is busy or could not close. Finish the dictation or quit it, then try again.",
+        );
+        return;
+    }
     let repo = find_repo();
 
     let main = create_main_window(&class);
@@ -216,7 +240,7 @@ fn run_deferred(actions: Vec<Deferred>) {
         match action {
             Deferred::OpenWindow => {
                 let data = with_app(|app| app.data_dir()).unwrap_or_default();
-                let opened = webui::open(main, &data, move |text| post_event(Event::Page(text)));
+                let opened = webui::open(&data, |text| post_event(Event::Page(text)));
                 match opened {
                     Ok(()) => {}
                     Err(error) => {
@@ -238,6 +262,11 @@ fn run_deferred(actions: Vec<Deferred>) {
                 with_app(App::shutdown);
                 webui::close();
                 remove_tray(main);
+                {
+                    let mut events = EVENTS.lock().expect("event queue");
+                    MAIN.store(0, Ordering::SeqCst);
+                    events.clear();
+                }
                 // SAFETY: our own window; WM_DESTROY ends the message loop.
                 unsafe { DestroyWindow(main) };
             }
@@ -248,13 +277,15 @@ fn run_deferred(actions: Vec<Deferred>) {
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let handled = match message {
         WM_EVENT => {
-            // SAFETY: WM_EVENT carries a box made by `post_event`.
-            let event = unsafe { Box::from_raw(lparam as *mut Event) };
-            let mut event = Some(*event);
-            let done = dispatch(|app| app.event(event.take().expect("event")));
-            if !done && let Some(event) = event {
-                // The app is busy in a nested message loop; try again shortly.
-                post_event(event);
+            let done = dispatch(|app| {
+                let event = EVENTS.lock().expect("event queue").pop_front();
+                if let Some(event) = event {
+                    app.event(event);
+                }
+            });
+            if !done && !EVENTS.lock().expect("event queue").is_empty() {
+                // SAFETY: retry the wakeup after the current handler releases the app.
+                unsafe { PostMessageW(window, WM_EVENT, 0, 0) };
             }
             true
         }
@@ -288,16 +319,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_QUIT_REQUEST => {
             // Answer before closing: 1 busy, 2 closing.
-            let busy = with_app(|app| app.busy()).unwrap_or(true);
-            if !busy {
-                // SAFETY: posting to our own window.
-                unsafe { PostMessageW(window, WM_APP + 5, 0, 0) };
-            }
-            return if busy { 1 } else { 2 };
-        }
-        m if m == WM_APP + 5 => {
-            run_deferred(vec![Deferred::Quit]);
-            true
+            return with_app(|app| {
+                if app.busy() {
+                    1
+                } else {
+                    app.request_quit();
+                    2
+                }
+            })
+            .unwrap_or(1);
         }
         WM_DESTROY => {
             // SAFETY: ends the message loop.
@@ -320,24 +350,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 fn tray_data(window: HWND, tooltip: &str) -> NOTIFYICONDATAW {
-    // SAFETY: zeroed is a valid NOTIFYICONDATAW; the icon is a shared resource handle.
+    // SAFETY: zeroed is a valid NOTIFYICONDATAW.
     let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = window;
     data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    data.uCallbackMessage = WM_TRAY;
-    // SAFETY: loading icon resource 1 at the small-icon size.
-    data.hIcon = unsafe {
-        LoadImageW(
-            win::instance(),
-            1 as _,
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR,
-        )
-    };
+    data.uFlags = NIF_TIP;
     for (slot, unit) in data.szTip.iter_mut().zip(tooltip.encode_utf16().take(127)) {
         *slot = unit;
     }
@@ -345,8 +363,25 @@ fn tray_data(window: HWND, tooltip: &str) -> NOTIFYICONDATAW {
 }
 
 fn add_tray(window: HWND, tooltip: &str) {
+    let mut data = tray_data(window, tooltip);
+    data.uFlags |= NIF_ICON | NIF_MESSAGE;
+    data.uCallbackMessage = WM_TRAY;
+    if TRAY_ICON.get().is_null() {
+        // SAFETY: loading our own icon resource at the small-icon size.
+        TRAY_ICON.set(unsafe {
+            LoadImageW(
+                win::instance(),
+                1 as _,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
+        });
+    }
+    data.hIcon = TRAY_ICON.get();
     // SAFETY: the structure is fully initialised.
-    unsafe { Shell_NotifyIconW(NIM_ADD, &tray_data(window, tooltip)) };
+    unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
 }
 
 fn update_tray(window: HWND, tooltip: &str) {
@@ -357,6 +392,11 @@ fn update_tray(window: HWND, tooltip: &str) {
 fn remove_tray(window: HWND) {
     // SAFETY: as above.
     unsafe { Shell_NotifyIconW(NIM_DELETE, &tray_data(window, "")) };
+    let icon = TRAY_ICON.replace(null_mut());
+    if !icon.is_null() {
+        // SAFETY: the tray no longer uses this icon, which we loaded without LR_SHARED.
+        unsafe { DestroyIcon(icon) };
+    }
 }
 
 fn tray_menu(window: HWND) {
@@ -385,7 +425,9 @@ fn tray_menu(window: HWND) {
                 win::set_clipboard(window, &text);
             }
         }
-        MENU_QUIT => run_deferred(vec![Deferred::Quit]),
+        MENU_QUIT => {
+            dispatch(App::request_quit);
+        }
         _ => {}
     }
 }
@@ -405,47 +447,45 @@ fn quit_running_session() -> i32 {
         if SendMessageTimeoutW(running, WM_QUIT_REQUEST, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut reply) == 0 || reply != 2 {
             return 1;
         }
-        // Wait for the process itself, so its exe is unlocked before it is replaced.
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
-        if handle.is_null() {
-            return 2;
-        }
-        let finished = WaitForSingleObject(handle, 20_000) == 0;
-        CloseHandle(handle);
-        if finished { 2 } else { 1 }
+        wait_for_exit(process)
     }
 }
 
 /// Close a running session of the old Python app, which held the same shortcuts. It listens on a
 /// Qt local socket (a named pipe) and answers "quit" with "quit:<pid>", or "busy" during a dictation.
-fn retire_python_session() {
+fn quit_python_session() -> i32 {
     use std::io::{Read, Write};
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "Windows".into());
     let pipe = format!(r"\\.\pipe\LocalDictation-{user}");
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reply = (|| {
-            let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(&pipe).ok()?;
-            pipe.write_all(b"quit").ok()?;
+            let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
+            pipe.write_all(b"quit")?;
             let mut buffer = [0u8; 64];
-            let count = pipe.read(&mut buffer).ok()?;
-            Some(String::from_utf8_lossy(&buffer[..count]).into_owned())
+            let count = pipe.read(&mut buffer)?;
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&buffer[..count]).into_owned())
         })();
         let _ = sender.send(reply);
     });
-    let Ok(Some(reply)) = receiver.recv_timeout(std::time::Duration::from_secs(3)) else {
-        return;
-    };
-    if let Some(pid) = reply.strip_prefix("quit:").and_then(|pid| pid.trim().parse::<u32>().ok()) {
-        // SAFETY: plain Win32 calls with checked handles.
-        unsafe {
-            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if !handle.is_null() {
-                WaitForSingleObject(handle, 20_000);
-                CloseHandle(handle);
-            }
+    match receiver.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Ok(Ok(reply)) => {
+            reply.strip_prefix("quit:").and_then(|pid| pid.trim().parse::<u32>().ok()).map_or(1, wait_for_exit)
         }
-    } else if reply == "busy" {
-        whisper_flow::log::warn("The old Python session is busy with a dictation and was left running.");
+        _ => 1,
+    }
+}
+
+fn wait_for_exit(process: u32) -> i32 {
+    // SAFETY: wait on the process handle obtained here and close it afterwards.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+        if handle.is_null() {
+            return if process != 0 && GetLastError() == ERROR_INVALID_PARAMETER { 2 } else { 1 };
+        }
+        let finished = WaitForSingleObject(handle, 20_000) == 0;
+        CloseHandle(handle);
+        if finished { 2 } else { 1 }
     }
 }
