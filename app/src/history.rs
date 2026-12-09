@@ -19,6 +19,8 @@ pub struct Transcript {
     pub body: String,
     /// `dictation` for voice typing, or `session` for a meeting recording or imported file.
     pub kind: String,
+    /// File name of the stored WAV, when it is still on disk.
+    pub audio: Option<String>,
 }
 
 pub struct History {
@@ -82,9 +84,9 @@ impl History {
         Ok(())
     }
 
-    /// Keep a meeting recording with an empty transcript until it is transcribed.
-    pub fn add_session(&self, audio: PendingRecording) -> Result<i64, Box<dyn std::error::Error>> {
-        self.store("", audio, "session")
+    /// Keep a meeting recording. `body` may be empty until it is transcribed, or already hold live text.
+    pub fn add_session(&self, body: &str, audio: PendingRecording) -> Result<i64, Box<dyn std::error::Error>> {
+        self.store(body, audio, "session")
     }
 
     /// Keep an imported long-form file and its transcript. Re-transcription uses session formatting.
@@ -112,11 +114,15 @@ impl History {
         if !self.directory.join(FILE).exists() {
             return Ok(Vec::new());
         }
+        let recordings = self.recordings.clone();
         let database = self.open()?;
-        let mut query = database
-            .prepare("SELECT id, created_at, body, COALESCE(kind, 'dictation') FROM transcripts ORDER BY id DESC")?;
+        let mut query = database.prepare(
+            "SELECT id, created_at, body, COALESCE(kind, 'dictation'), audio FROM transcripts ORDER BY id DESC",
+        )?;
         let rows = query.query_map([], |row| {
-            Ok(Transcript { id: row.get(0)?, created_at: row.get(1)?, body: row.get(2)?, kind: row.get(3)? })
+            let name: Option<String> = row.get(4)?;
+            let audio = name.filter(|name| recordings.join(name).is_file());
+            Ok(Transcript { id: row.get(0)?, created_at: row.get(1)?, body: row.get(2)?, kind: row.get(3)?, audio })
         })?;
         rows.collect()
     }

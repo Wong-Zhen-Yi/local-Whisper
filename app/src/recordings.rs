@@ -101,6 +101,11 @@ impl WavWriter {
         Ok(())
     }
 
+    pub fn flush(&mut self) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("The recording is closed."))?;
+        file.flush()
+    }
+
     pub fn frames(&self) -> u64 {
         self.frames
     }
@@ -226,6 +231,46 @@ fn open_wav(path: &Path) -> io::Result<OpenWav> {
     };
     let sample_rate = sample_rate.ok_or_else(|| invalid("The recording is incomplete."))?;
     Ok(OpenWav { file, info: WavInfo { sample_rate, frames } })
+}
+
+/// A slice of an in-progress or finished 16-bit mono WAV. `start` and `end` are frame indexes.
+pub struct AudioSpan {
+    pub path: PathBuf,
+    pub rate: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Mix time-aligned slices into one WAV. Used for live transcription of a recording still being written.
+pub fn mix_spans(spans: &[AudioSpan], directory: &Path, stem: &str) -> io::Result<PathBuf> {
+    if spans.is_empty() {
+        return Err(io::Error::other("Nothing was recorded."));
+    }
+    let mut parts = Vec::new();
+    for (index, span) in spans.iter().enumerate() {
+        let samples = read_pcm(&span.path, span.start, span.end)?;
+        let mut writer = WavWriter::create(directory, &format!("{stem}-span-{index}"), span.rate.max(1))?;
+        writer.write(&samples)?;
+        parts.push(writer.finish()?);
+    }
+    let mixed = mix_mono(&parts, directory, stem)?;
+    for path in parts {
+        let _ = fs::remove_file(path);
+    }
+    Ok(mixed)
+}
+
+fn read_pcm(path: &Path, start: u64, end: u64) -> io::Result<Vec<i16>> {
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(44 + start.saturating_mul(2)))?;
+    let count = usize::try_from(end - start).unwrap_or(usize::MAX);
+    let mut bytes = vec![0u8; count.saturating_mul(2)];
+    file.read_exact(&mut bytes)?;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    Ok(pairs.iter().copied().map(i16::from_le_bytes).collect())
 }
 
 /// Average mono recordings into one WAV at the highest sample rate among them.

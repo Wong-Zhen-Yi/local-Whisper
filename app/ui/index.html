@@ -176,6 +176,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
         <button type="button" class="action" id="longform-save" disabled>Save as text</button>
       </div>
       <p class="transcript" id="longform-transcript" data-empty="The transcript will appear here." style="max-height:42vh;overflow:auto"></p>
+      <audio id="session-player" controls hidden></audio>
     </div>
     <p class="feedback" data-mirror role="status" aria-live="polite"></p>
   </section>
@@ -187,6 +188,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
       <div class="history">
         <fieldset class="entries" id="entries" aria-label="Saved transcripts"></fieldset>
         <p class="preview transcript" id="history-preview" data-empty="No saved transcript selected."></p>
+        <audio id="history-player" controls hidden></audio>
       </div>
       <div class="row">
         <button type="button" class="action" id="clear" command="show-modal" commandfor="confirm-clear">Clear history</button>
@@ -350,7 +352,7 @@ function renderLongform() {
   if (transcribing) [...sessionWave.children].forEach((bar) => { bar.style.height = ""; });
   if (sessionRecording) {
     $("longform-title").textContent = state.sessionClock || "00:00";
-    $("longform-details").textContent = "Stop keeps this recording on this PC. Discard throws it away.";
+    $("longform-details").textContent = "Text appears here as you go. Stop keeps the recording so you can play it.";
     $("longform-status").textContent = "Recording";
   } else if (state.saving) {
     $("longform-title").textContent = "Saving recording";
@@ -381,6 +383,17 @@ function renderLongform() {
     $("longform-details").textContent = "Auto keeps the clearest input and the clearest output. A device you check is always recorded.";
     $("longform-status").textContent = "Ready";
   }
+}
+const recordingUrl = (file) => file ? `http://recording.localhost/${encodeURIComponent(file)}` : "";
+function setPlayer(player, file) {
+  if (!file) {
+    player.pause();
+    player.removeAttribute("src");
+    player.hidden = true;
+    return;
+  }
+  if (player.getAttribute("src") !== recordingUrl(file)) player.src = recordingUrl(file);
+  player.hidden = false;
 }
 function renderSources() {
   const groups = $("source-groups");
@@ -478,6 +491,7 @@ function selectEntry(id) {
   $("history-preview").textContent = !row ? "" : pending
     ? "Not transcribed yet. Use Transcribe to run Whisper on the saved recording."
     : row.body;
+  setPlayer($("history-player"), row && row.audio);
   $("again").textContent = pending ? "Transcribe" : "Transcribe again";
   const input = document.querySelector(`#entries input[value="${id}"]`);
   if (input) input.checked = true;
@@ -608,6 +622,15 @@ window.receive = (message) => {
       state.longformText = message.text || "";
       $("longform-transcript").textContent = state.longformText;
       renderLongform();
+      break;
+    case "live-text":
+      state.longformText = message.text || "";
+      $("longform-transcript").textContent = state.longformText;
+      $("longform-transcript").scrollTop = $("longform-transcript").scrollHeight;
+      renderLongform();
+      break;
+    case "playback":
+      setPlayer($("session-player"), message.file || "");
       break;
     case "level": drawLevel(message.value); break;
     case "latest":

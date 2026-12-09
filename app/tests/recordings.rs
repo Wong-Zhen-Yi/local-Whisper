@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::time::{Duration, SystemTime};
 
-use whisper_flow::recordings::{RETENTION, WavWriter, clarity, clearest, mix_mono, purge, read};
+use whisper_flow::recordings::{RETENTION, WavWriter, clarity, clearest, mix_mono, mix_spans, purge, read};
 
 #[test]
 fn finished_recording_is_a_canonical_16_bit_mono_wav() {
@@ -115,6 +115,23 @@ fn auto_prefers_a_voice_over_hiss_or_silence() {
     assert!(clarity(&hiss).unwrap() >= clarity(&silence).unwrap());
     assert_eq!(clearest(&[silence, hiss.clone(), voice.clone()]).unwrap(), 2);
     assert_eq!(clearest(&[voice, hiss]).unwrap(), 0);
+}
+
+#[test]
+fn a_span_keeps_only_the_requested_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = write_pattern(dir.path(), "source", &[1, 2, 3, 4]);
+    let mixed = mix_spans(
+        &[whisper_flow::recordings::AudioSpan { path: source, rate: 16_000, start: 2, end: 4 }],
+        dir.path(),
+        "clip",
+    )
+    .unwrap();
+    let bytes = fs::read(&mixed).unwrap();
+    assert_eq!(
+        &bytes[bytes.len() - 4..],
+        &3i16.to_le_bytes().into_iter().chain(4i16.to_le_bytes()).collect::<Vec<_>>()
+    );
 }
 
 fn write_pattern(directory: &std::path::Path, stem: &str, samples: &[i16]) -> std::path::PathBuf {

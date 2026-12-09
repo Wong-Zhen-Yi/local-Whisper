@@ -133,7 +133,7 @@ fn a_session_recording_is_saved_for_later_and_is_not_the_latest_dictation() {
     fs::create_dir_all(&pending).unwrap();
     let staged = pending.join("meeting.wav");
     fs::write(&staged, b"RIFF").unwrap();
-    let id = history.add_session(PendingRecording::new(staged)).unwrap();
+    let id = history.add_session("", PendingRecording::new(staged)).unwrap();
     assert!(history.is_session(id).unwrap());
     assert_eq!(history.latest().unwrap().as_deref(), Some("dictated"));
     let rows = history.transcripts().unwrap();

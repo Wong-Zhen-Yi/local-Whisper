@@ -56,7 +56,9 @@ pub enum Event {
     SessionKept {
         id: Option<i64>,
         seconds: f64,
+        file: Option<String>,
     },
+    LiveText(String),
     Updated {
         text: String,
         result: rusqlite::Result<bool>,
@@ -178,6 +180,8 @@ pub struct App {
     /// Meeting recording kept in history, waiting to be transcribed or already transcribed.
     session_id: Option<i64>,
     session_seconds: f64,
+    /// Transcript produced while a session is still recording. Shown on the tray indicator.
+    live_text: String,
     activity: Activity,
     /// The session WAV is being moved into history, before transcription.
     saving_session: bool,
@@ -231,6 +235,7 @@ impl App {
             longform_source: None,
             session_id: None,
             session_seconds: 0.0,
+            live_text: String::new(),
             activity: Activity::Dictation,
             saving_session: false,
         };
@@ -247,7 +252,16 @@ impl App {
     }
 
     pub fn tooltip(&self) -> String {
-        format!("Whisper flow · {}", self.texts().0)
+        if self.activity == Activity::Session && self.phase != Phase::Ready {
+            let tail = transcript_tail(&self.live_text, 110);
+            if tail.is_empty() {
+                format!("Live · {}", format_clock(self.started.elapsed().as_secs_f64()))
+            } else {
+                format!("Live · {tail}")
+            }
+        } else {
+            format!("Whisper flow · {}", self.texts().0)
+        }
     }
 
     pub fn latest(&self) -> &str {
@@ -371,7 +385,7 @@ impl App {
     }
 
     /// Record a meeting, podcast, or call from the chosen microphones and computer outputs.
-    /// Whisper stays unloaded until Transcribe is clicked.
+    /// Whisper loads while the recording starts so text can appear before it stops.
     fn start_session(&mut self, microphones: Vec<String>, outputs: Vec<String>, input_auto: bool, output_auto: bool) {
         if self.closing || self.phase != Phase::Ready {
             return;
@@ -385,6 +399,7 @@ impl App {
         self.target = None;
         self.session_id = None;
         self.session_seconds = 0.0;
+        self.live_text.clear();
         self.longform_source = None;
         self.overlay_point = win::cursor();
         self.source = self.settings.clone();
@@ -392,17 +407,36 @@ impl App {
         self.started = Instant::now();
         self.hotkeys.enable_cancel();
         self.set_feedback("", false, false);
-        self.unload();
+        self.warm_up();
         self.set_phase(Phase::Recording);
         self.publish_file();
         webui::send(&json!({"type": "session-clock", "text": "00:00"}));
+        webui::send(&json!({"type": "live-text", "text": ""}));
+        webui::send(&json!({"type": "playback", "file": ""}));
+        let (engine, settings, repo, cancel) =
+            (self.engine.clone(), self.source.clone(), self.repo.clone(), self.cancel.clone());
+        let transcribe = Box::new(move |path: &std::path::Path| {
+            match transcribe_session(&Setup::discover(&repo), &settings, path, &engine, &cancel) {
+                Ok(transcription) => transcription.text,
+                Err(engine::Error::Canceled) => String::new(),
+                Err(error) => {
+                    whisper_flow::log::warn(&format!("Live transcription failed: {error}"));
+                    String::new()
+                }
+            }
+        });
+        let publish = Box::new(|text: &str| post_event(Event::LiveText(text.to_string())));
         self.capture = Some(Capture::start_session(
-            microphones,
-            outputs,
-            input_auto,
-            output_auto,
-            self.recordings.join("pending"),
-            win::recording_stem(),
+            audio::SessionJob {
+                checked_microphones: microphones,
+                checked_outputs: outputs,
+                input_auto,
+                output_auto,
+                directory: self.recordings.join("pending"),
+                stem: win::recording_stem(),
+                transcribe,
+                publish,
+            },
             move |result| post_event(Event::Recorded(result)),
         ));
     }
@@ -460,9 +494,13 @@ impl App {
             let clock = format_clock(self.started.elapsed().as_secs_f64());
             webui::send(&json!({"type": "session-clock", "text": clock}));
         }
-        let indicate = self.source.show_indicator
+        if self.activity == Activity::Session && self.phase != Phase::Ready {
+            self.show_live_overlay(level);
+        }
+        let indicate = self.activity != Activity::Session
+            && self.source.show_indicator
             && self.phase != Phase::Ready
-            && (self.mode != Mode::Button || self.activity != Activity::Dictation);
+            && self.mode != Mode::Button;
         if indicate {
             let title = if self.cancel.load(Ordering::SeqCst) {
                 "Canceling…".to_string()
@@ -470,8 +508,6 @@ impl App {
                 "Saving recording…".to_string()
             } else if self.phase == Phase::Processing {
                 if self.typing.is_some() { "Typing…" } else { "Transcribing…" }.to_string()
-            } else if self.activity == Activity::Session {
-                format!("Recording · {}", format_clock(self.started.elapsed().as_secs_f64()))
             } else {
                 format!("Listening · {}", format_clock(self.started.elapsed().as_secs_f64()))
             };
@@ -481,11 +517,32 @@ impl App {
         }
     }
 
+    /// The tray indicator keeps the live transcript up after the window is closed.
+    fn show_live_overlay(&mut self, level: f32) {
+        let title = if self.cancel.load(Ordering::SeqCst) {
+            "Canceling…".to_string()
+        } else {
+            let tail = transcript_tail(&self.live_text, 96);
+            if tail.is_empty() {
+                format!("Live · {}", format_clock(self.started.elapsed().as_secs_f64()))
+            } else {
+                format!("Live · {tail}")
+            }
+        };
+        let mode = if self.phase == Phase::Recording { overlay::Mode::Recording } else { overlay::Mode::Processing };
+        self.overlay.update(&title, mode, level, self.overlay_point);
+    }
+
     fn on_recorded(&mut self, result: Result<Recorded, String>) {
         self.capture = None;
         let session = self.activity == Activity::Session;
         if self.cancel.load(Ordering::SeqCst) {
             drop(result);
+            if session {
+                self.live_text.clear();
+                webui::send(&json!({"type": "live-text", "text": ""}));
+                webui::send(&json!({"type": "playback", "file": ""}));
+            }
             let message = if session { "Recording discarded." } else { "Dictation canceled." };
             return self.finish(message, false, "");
         }
@@ -517,24 +574,28 @@ impl App {
 
     fn keep_session(&mut self, recorded: Recorded) {
         let seconds = recorded.seconds;
+        let text = recorded.text;
         self.saving_session = true;
         if self.phase != Phase::Processing {
             self.set_phase(Phase::Processing);
         }
         self.set_feedback("Saving the recording…", false, false);
         self.history_task(move |history| {
-            let id = match history.add_session(recorded.audio) {
+            let id = match history.add_session(&text, recorded.audio) {
                 Ok(id) => Some(id),
                 Err(error) => {
                     whisper_flow::log::error(&format!("Could not save the session recording: {error}"));
                     None
                 }
             };
-            post_event(Event::SessionKept { id, seconds });
+            let file = id.and_then(|id| {
+                history.recording(id).ok().flatten().and_then(|path| path.file_name()?.to_str().map(str::to_string))
+            });
+            post_event(Event::SessionKept { id, seconds, file });
         });
     }
 
-    fn on_session_kept(&mut self, id: Option<i64>, seconds: f64) {
+    fn on_session_kept(&mut self, id: Option<i64>, seconds: f64, file: Option<String>) {
         if self.cancel.load(Ordering::SeqCst) {
             if let Some(id) = id {
                 self.history_task(move |history| {
@@ -553,6 +614,9 @@ impl App {
         self.saving_session = false;
         self.publish_file();
         self.send_history();
+        if let Some(file) = file {
+            webui::send(&json!({"type": "playback", "file": file}));
+        }
         self.finish(
             &format!("Recorded {}. It is in History. Click Transcribe now or later.", format_clock(seconds)),
             false,
@@ -1343,7 +1407,14 @@ impl App {
                 self.delivery_finished(copied, inserted, typing_error, saved);
             }
             Event::LongformSaved { saved } => self.on_longform_saved(saved),
-            Event::SessionKept { id, seconds } => self.on_session_kept(id, seconds),
+            Event::SessionKept { id, seconds, file } => self.on_session_kept(id, seconds, file),
+            Event::LiveText(text) => {
+                self.live_text = text.clone();
+                webui::send(&json!({"type": "live-text", "text": text}));
+                let level = self.capture.as_ref().map(Capture::level).unwrap_or(0.0);
+                self.show_live_overlay(level);
+                self.deferred.push(Deferred::Tooltip);
+            }
             Event::Updated { text, result, session } => self.on_transcript_updated(text, result, session),
             Event::History(rows) => webui::send(&json!({"type": "history", "rows": rows})),
             Event::Latest(text) => self.set_latest(&text),
@@ -1485,6 +1556,20 @@ fn string_list(message: &Value, key: &str) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// The end of a live transcript, collapsed to one line for the tray indicator.
+fn transcript_tail(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = flat.chars().count();
+    if count <= max_chars {
+        return flat;
+    }
+    let mut tail: String = flat.chars().skip(count - max_chars).collect();
+    if let Some(space) = tail.find(' ') {
+        tail.replace_range(..space, "");
+    }
+    format!("…{}", tail.trim_start())
 }
 
 fn format_clock(seconds: f64) -> String {

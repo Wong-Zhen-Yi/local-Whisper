@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,9 +18,30 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, SupportedStreamConfig}
 use whisper_flow::recordings::{PendingRecording, WavWriter};
 
 /// A finished capture: the WAV file and its length.
+/// What the Transcribe page asked to record, plus the hooks for live text.
+pub struct SessionJob {
+    pub checked_microphones: Vec<String>,
+    pub checked_outputs: Vec<String>,
+    pub input_auto: bool,
+    pub output_auto: bool,
+    pub directory: PathBuf,
+    pub stem: String,
+    pub transcribe: Box<dyn Fn(&std::path::Path) -> String + Send>,
+    pub publish: Box<dyn Fn(&str) + Send>,
+}
+
+struct SessionRun {
+    job: SessionJob,
+    plan: Vec<PlannedSource>,
+    stop: Arc<AtomicBool>,
+    levels: Vec<Arc<AtomicU32>>,
+}
+
 pub struct Recorded {
     pub audio: PendingRecording,
     pub seconds: f64,
+    /// Text already produced while the session was recording. Empty for dictation.
+    pub text: String,
 }
 
 /// Microphones and playback devices the Transcribe page can record, alone or together.
@@ -122,22 +143,13 @@ impl Capture {
 
     /// Record microphones and computer outputs. Auto, on either side, also captures every device
     /// on that side and keeps the clearest one. A device the user checked is always kept.
-    pub fn start_session(
-        checked_microphones: Vec<String>,
-        checked_outputs: Vec<String>,
-        input_auto: bool,
-        output_auto: bool,
-        directory: PathBuf,
-        stem: String,
-        done: impl FnOnce(Result<Recorded, String>) + Send + 'static,
-    ) -> Capture {
-        let plan = session_plan(&checked_microphones, &checked_outputs, input_auto, output_auto);
+    /// `transcribe` turns each live slice into text. `publish` receives the transcript so far.
+    pub fn start_session(job: SessionJob, done: impl FnOnce(Result<Recorded, String>) + Send + 'static) -> Capture {
+        let plan = session_plan(&job.checked_microphones, &job.checked_outputs, job.input_auto, job.output_auto);
         let stop = Arc::new(AtomicBool::new(false));
         let levels: Vec<_> = (0..plan.len().max(1)).map(|_| Arc::new(AtomicU32::new(0))).collect();
         let (thread_stop, thread_levels) = (stop.clone(), levels.clone());
-        thread::spawn(move || {
-            done(record_session(plan, input_auto, output_auto, directory, &stem, &thread_stop, &thread_levels))
-        });
+        thread::spawn(move || done(record_session(SessionRun { job, plan, stop: thread_stop, levels: thread_levels })));
         Capture { stop, levels }
     }
 
@@ -174,10 +186,10 @@ fn record(
     let (device, config) = resolve(SourceKind::Microphone, microphone)?;
     let label = source_label(SourceKind::Microphone, microphone);
     let (path, seconds) = capture_device(
-        CaptureJob { device, config, directory, stem, stop, level, label: &label, keep_partial: false },
+        CaptureJob { device, config, directory, stem, stop, level, label: &label, keep_partial: false, growing: None },
         |_| {},
     )?;
-    Ok(Recorded { audio: PendingRecording::new(path), seconds })
+    Ok(Recorded { audio: PendingRecording::new(path), seconds, text: String::new() })
 }
 
 fn session_plan(
@@ -226,19 +238,52 @@ struct Captured {
     path: PathBuf,
 }
 
-fn record_session(
-    plan: Vec<PlannedSource>,
-    input_auto: bool,
-    output_auto: bool,
-    directory: PathBuf,
-    stem: &str,
-    stop: &Arc<AtomicBool>,
-    levels: &[Arc<AtomicU32>],
-) -> Result<Recorded, String> {
+struct Growing {
+    tmp: PathBuf,
+    wav: PathBuf,
+    rate: AtomicU32,
+    frames: AtomicU64,
+    ready: AtomicBool,
+    finished: AtomicBool,
+}
+
+fn record_session(run: SessionRun) -> Result<Recorded, String> {
+    let SessionRun { job, plan, stop, levels } = run;
+    let SessionJob {
+        input_auto,
+        output_auto,
+        directory,
+        stem,
+        transcribe,
+        publish,
+        checked_microphones: _,
+        checked_outputs: _,
+    } = job;
+    let stem = stem.as_str();
+    let stop = &stop;
     if plan.is_empty() {
         return Err("Turn on Auto or choose an input or an output.".into());
     }
     let count = plan.len();
+    let growings: Vec<Arc<Growing>> = (0..count)
+        .map(|index| {
+            let part = format!("{stem}-src-{index}");
+            Arc::new(Growing {
+                tmp: directory.join(format!("{part}.tmp")),
+                wav: directory.join(format!("{part}.wav")),
+                rate: AtomicU32::new(0),
+                frames: AtomicU64::new(0),
+                ready: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            })
+        })
+        .collect();
+    let live_sources = growings.clone();
+    let live_directory = directory.clone();
+    let live_stem = stem.to_string();
+    let live_stop = stop.clone();
+    let live =
+        thread::spawn(move || live_transcript(live_sources, live_directory, live_stem, live_stop, transcribe, publish));
     let (started_sender, started_receiver) = mpsc::channel::<Boot>();
     let (done_sender, done_receiver) = mpsc::channel::<Finished>();
     for (index, (source, level)) in plan.iter().zip(levels.iter().cloned()).enumerate() {
@@ -249,6 +294,7 @@ fn record_session(
         let done_sender = done_sender.clone();
         let kind = source.kind;
         let name = source.name.clone();
+        let growing = growings[index].clone();
         thread::spawn(move || {
             let outcome = match resolve(kind, &name) {
                 Ok((device, config)) => {
@@ -263,6 +309,7 @@ fn record_session(
                             level: &level,
                             label: &label,
                             keep_partial: true,
+                            growing: Some(growing),
                         },
                         |result| {
                             let _ = started_sender.send(Boot { index, result });
@@ -328,6 +375,8 @@ fn record_session(
             captured.push(Captured { index, kind: source.kind, required: source.required, path });
         }
     }
+    // Captures have finished writing. Let the live transcript read the tail before those files are removed.
+    let text = live.join().unwrap_or_default();
     if let Some(error) = required_error {
         for item in captured {
             drop(PendingRecording::new(item.path));
@@ -359,7 +408,7 @@ fn record_session(
         drop(PendingRecording::new(item.path));
     }
     let seconds = whisper_flow::recordings::read(&mixed).map(|info| info.seconds()).unwrap_or(0.0);
-    Ok(Recorded { audio: PendingRecording::new(mixed), seconds })
+    Ok(Recorded { audio: PendingRecording::new(mixed), seconds, text })
 }
 
 /// Auto keeps the clearest recording on that side. Every device the user checked is kept too.
@@ -458,10 +507,11 @@ struct CaptureJob<'a> {
     level: &'a AtomicU32,
     label: &'a str,
     keep_partial: bool,
+    growing: Option<Arc<Growing>>,
 }
 
 fn capture_device(job: CaptureJob<'_>, on_started: impl FnOnce(Result<(), String>)) -> Result<(PathBuf, f64), String> {
-    let CaptureJob { device, config, directory, stem, stop, level, label, keep_partial } = job;
+    let CaptureJob { device, config, directory, stem, stop, level, label, keep_partial, growing } = job;
     let channels = usize::from(config.channels()).max(1);
     let rate = config.sample_rate();
     let sample_format = config.sample_format();
@@ -500,12 +550,19 @@ fn capture_device(job: CaptureJob<'_>, on_started: impl FnOnce(Result<(), String
     if stream.play().is_err() {
         let error = format!("{label} could not be started.");
         on_started(Err(error.clone()));
+        close_growing(&growing, 0);
         writer.discard();
         return Err(error);
     }
     on_started(Ok(()));
     let write = |block: Vec<i16>, writer: &mut WavWriter| -> Result<(), String> {
         writer.write(&block).map_err(|error| format!("The recording could not be saved: {error}"))?;
+        let _ = writer.flush();
+        if let Some(growing) = &growing {
+            growing.frames.store(writer.frames(), Ordering::Release);
+            growing.rate.store(writer.sample_rate(), Ordering::Release);
+            growing.ready.store(true, Ordering::Release);
+        }
         if !block.is_empty() {
             let power: f64 = block.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / block.len() as f64;
             let rms = (power.sqrt() / 32768.0) as f32;
@@ -536,19 +593,140 @@ fn capture_device(job: CaptureJob<'_>, on_started: impl FnOnce(Result<(), String
     if let Err(error) = outcome {
         if keep_partial && writer.frames() > 0 {
             whisper_flow::log::warn(&format!("{label} stopped early: {error}"));
+            let frames = writer.frames();
             let seconds = writer.seconds();
             let path = writer.finish().map_err(|error| format!("The recording could not be saved: {error}"))?;
+            close_growing(&growing, frames);
             return Ok((path, seconds));
         }
+        close_growing(&growing, writer.frames());
         writer.discard();
         return Err(error);
     }
     while let Ok(block) = receiver.try_recv() {
         write(block, &mut writer)?;
     }
+    let frames = writer.frames();
     let seconds = writer.seconds();
     let path = writer.finish().map_err(|error| format!("The recording could not be saved: {error}"))?;
+    close_growing(&growing, frames);
     Ok((path, seconds))
+}
+
+fn close_growing(growing: &Option<Arc<Growing>>, frames: u64) {
+    if let Some(growing) = growing {
+        growing.frames.store(frames, Ordering::Release);
+        growing.finished.store(true, Ordering::Release);
+    }
+}
+
+/// Transcribe new audio every few seconds while the sources are still recording.
+fn live_transcript(
+    sources: Vec<Arc<Growing>>,
+    directory: PathBuf,
+    stem: String,
+    stop: Arc<AtomicBool>,
+    transcribe: Box<dyn Fn(&std::path::Path) -> String + Send>,
+    publish: Box<dyn Fn(&str) + Send>,
+) -> String {
+    let mut cursor = 0.0;
+    let mut text = String::new();
+    let mut slice = 0u32;
+    let mut stopped_at = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            stopped_at.get_or_insert_with(Instant::now);
+        }
+        let ready: Vec<_> = sources
+            .iter()
+            .filter(|source| source.ready.load(Ordering::Acquire) && source.rate.load(Ordering::Acquire) > 0)
+            .collect();
+        let durations: Vec<(f64, bool)> = ready
+            .iter()
+            .map(|source| {
+                let rate = source.rate.load(Ordering::Acquire).max(1);
+                let frames = source.frames.load(Ordering::Acquire);
+                (frames as f64 / f64::from(rate), source.finished.load(Ordering::Acquire))
+            })
+            .collect();
+        let longest = durations.iter().map(|(duration, _)| *duration).fold(0.0, f64::max);
+        let available = durations
+            .iter()
+            .filter(|(duration, finished)| !finished || *duration + 1.0 >= longest)
+            .map(|(duration, _)| *duration)
+            .fold(longest, f64::min);
+        let available = if durations.is_empty() { 0.0 } else { available };
+        let pending = (available - cursor).max(0.0);
+        let all_finished = ready.iter().all(|source| source.finished.load(Ordering::Acquire));
+        let stopped_for = stopped_at.map(|time| time.elapsed()).unwrap_or(Duration::ZERO);
+        let drain = stop.load(Ordering::SeqCst) && (all_finished || stopped_for > Duration::from_secs(3));
+        if pending >= 12.0 || (drain && pending >= 0.35) {
+            let span = if drain { pending } else { pending.min(30.0) };
+            if let Some(piece) = transcribe_slice(&sources, &directory, &stem, cursor, span, slice, &transcribe) {
+                append_live(&mut text, &piece);
+                publish(&text);
+            }
+            cursor += span;
+            slice += 1;
+            if !drain {
+                continue;
+            }
+        }
+        if drain {
+            break;
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+    text
+}
+
+fn transcribe_slice(
+    sources: &[Arc<Growing>],
+    directory: &std::path::Path,
+    stem: &str,
+    cursor: f64,
+    span: f64,
+    slice: u32,
+    transcribe: &dyn Fn(&std::path::Path) -> String,
+) -> Option<String> {
+    let mut spans = Vec::new();
+    for source in sources {
+        if !source.ready.load(Ordering::Acquire) {
+            continue;
+        }
+        let rate = source.rate.load(Ordering::Acquire).max(1);
+        let frames = source.frames.load(Ordering::Acquire);
+        let start = (cursor * f64::from(rate)).round() as u64;
+        let mut end = ((cursor + span) * f64::from(rate)).round() as u64;
+        end = end.min(frames);
+        if end <= start {
+            continue;
+        }
+        let path = if source.finished.load(Ordering::Acquire) && source.wav.is_file() {
+            source.wav.clone()
+        } else {
+            source.tmp.clone()
+        };
+        spans.push(whisper_flow::recordings::AudioSpan { path, rate, start, end });
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let wav = whisper_flow::recordings::mix_spans(&spans, directory, &format!("{stem}-live-{slice}")).ok()?;
+    let text = transcribe(&wav);
+    let _ = std::fs::remove_file(wav);
+    Some(text)
+}
+
+fn append_live(text: &mut String, piece: &str) {
+    let piece = piece.trim();
+    if piece.is_empty() {
+        return;
+    }
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(piece);
 }
 
 fn build_stream<T>(

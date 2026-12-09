@@ -4,7 +4,10 @@
 //! The page talks to the app with JSON messages: `window.ipc.postMessage(...)` towards Rust, and
 //! `window.receive({...})` back (see `ui/index.html`).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroIsize;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -128,12 +131,14 @@ pub fn open(data: &Path, on_message: impl Fn(String) + 'static) -> Result<(), St
         SetForegroundWindow(window);
     }
     let mut context = WebContext::new(Some(data.join("WebView2")));
+    let recordings = data.join("recordings");
     let parent = Window(window);
     OPENING.set(window);
     CLOSE_AFTER_OPEN.set(false);
     let built = WebViewBuilder::new_with_web_context(&mut context)
         .with_html(PAGE)
         .with_background_color((0x11, 0x13, 0x1c, 0xff))
+        .with_custom_protocol("recording".into(), move |_id, request| serve_recording(&recordings, request))
         .with_ipc_handler(move |request| on_message(request.into_body()))
         // The page is self-contained; links never navigate the app window away.
         .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
@@ -167,6 +172,59 @@ pub fn close() {
 
 /// Send a message to the page. Messages sent before the page is ready are dropped; the page asks for
 /// the full state with `ready` once loaded.
+/// Serve one recording to the page's audio player. Only a bare `.wav` name in the recordings folder is accepted.
+fn serve_recording(directory: &Path, request: wry::http::Request<Vec<u8>>) -> wry::http::Response<Cow<'static, [u8]>> {
+    let empty = |status| wry::http::Response::builder().status(status).body(Cow::Owned(Vec::new())).unwrap();
+    let name = request.uri().path().rsplit('/').next().unwrap_or("");
+    if name.is_empty()
+        || name.contains(['/', '\\'])
+        || name.contains("..")
+        || !name.to_ascii_lowercase().ends_with(".wav")
+    {
+        return empty(404);
+    }
+    let path = directory.join(name);
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(_) => return empty(404),
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if length == 0 {
+        return empty(404);
+    }
+    let requested = request
+        .headers()
+        .get(wry::http::header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|header| byte_range(header, length));
+    let (start, mut end) = requested.unwrap_or((0, length - 1));
+    if start >= length {
+        return empty(416);
+    }
+    end = end.min(start.saturating_add(1024 * 1024 - 1)).min(length - 1);
+    let mut bytes = vec![0u8; (end - start + 1) as usize];
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut bytes).is_err() {
+        return empty(404);
+    }
+    let partial = start > 0 || end + 1 < length;
+    let mut response = wry::http::Response::builder()
+        .status(if partial { 206 } else { 200 })
+        .header(wry::http::header::CONTENT_TYPE, "audio/wav")
+        .header(wry::http::header::ACCEPT_RANGES, "bytes")
+        .header(wry::http::header::CONTENT_LENGTH, bytes.len());
+    if partial {
+        response = response.header(wry::http::header::CONTENT_RANGE, format!("bytes {start}-{end}/{length}"));
+    }
+    response.body(Cow::Owned(bytes)).unwrap_or_else(|_| empty(500))
+}
+
+fn byte_range(header: &str, length: u64) -> Option<(u64, u64)> {
+    let (start, end) = header.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let start = start.parse().ok()?;
+    let end = if end.is_empty() { length - 1 } else { end.parse().ok()? };
+    (start < length).then_some((start, end.min(length - 1)))
+}
+
 pub fn send(message: &Value) {
     UI.with(|ui| {
         if let Ok(ui) = ui.try_borrow()

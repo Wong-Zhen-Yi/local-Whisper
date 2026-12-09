@@ -8,10 +8,10 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BS_SOLID, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRoundRectRgn, CreateSolidBrush, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, ExtCreatePen, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, InvalidateRect, LOGBRUSH, LineTo,
-    MoveToEx, NULL_BRUSH, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, ExtCreatePen, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W,
+    InvalidateRect, LOGBRUSH, LineTo, MoveToEx, NULL_BRUSH, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_SOLID,
+    ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -129,7 +129,7 @@ impl Overlay {
             state.scale = scale;
             state.title.clone()
         });
-        let text_width = measure(&title, scale).max((118.0 * scale) as i32);
+        let text_width = measure(&title, scale).clamp((118.0 * scale) as i32, (420.0 * scale) as i32);
         let s = |value: f32| (value * scale).round() as i32;
         let (width, height) = (s(16.0 + 75.0 + 10.0 + 16.0) + text_width, s(48.0));
         let area = win::work_area(point);
@@ -255,7 +255,7 @@ unsafe fn paint(window: HWND) {
                     title.as_mut_ptr(),
                     title.len() as i32,
                     &mut text_rect,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
             SelectObject(dc, old_font);
