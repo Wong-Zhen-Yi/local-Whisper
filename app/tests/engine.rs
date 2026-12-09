@@ -5,7 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use whisper_flow::engine::{
-    Command, Engine, Error, Output, RunError, Runner, Setup, frame, parse_reply, prepare, request, worker_command,
+    Command, Engine, Error, Frame, Output, Progress, RunError, Runner, Setup, frame, longform_request, parse_frame,
+    parse_reply, prepare, request, worker_command,
 };
 use whisper_flow::settings::Settings;
 
@@ -92,6 +93,34 @@ fn replies_give_the_text_and_backend_or_the_worker_error() {
 }
 
 #[test]
+fn frames_carry_progress_before_the_final_reply() {
+    assert_eq!(
+        parse_frame(br#"{"progress": {"done_seconds": 12.5, "total_seconds": 60.0}}"#).unwrap(),
+        Frame::Progress(Progress { done_seconds: 12.5, total_seconds: 60.0 })
+    );
+    let done = parse_frame(br#"{"text": "Hello", "backend": "CPU"}"#).unwrap();
+    assert!(matches!(done, Frame::Done(reply) if reply.text == "Hello" && reply.backend == "CPU"));
+    assert!(matches!(
+        parse_reply(br#"{"progress": {"done_seconds": 1.0, "total_seconds": 2.0}}"#),
+        Err(Error::Failed(_))
+    ));
+}
+
+#[test]
+fn longform_request_names_source_and_destination_wav() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("talk.mp3");
+    fs::write(&source, b"not really mp3").unwrap();
+    let save = dir.path().join("pending").join("keep.wav");
+    let body = longform_request(&Settings::default(), &source, &save).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["mode"], "longform");
+    assert!(PathBuf::from(value["audio"].as_str().unwrap()).ends_with("talk.mp3"));
+    assert!(PathBuf::from(value["save_wav"].as_str().unwrap()).ends_with("keep.wav"));
+    assert!(save.parent().unwrap().is_dir());
+}
+
+#[test]
 fn worker_runs_the_stdio_mode_with_the_chosen_model_from_the_repository() {
     let (_dir, setup) = repo();
     let settings = Settings { model: "base".into(), device: "cpu".into(), ..Settings::default() };
@@ -136,7 +165,7 @@ fn python() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Replies with the request's length, sleeps on "slow", and exits on "die".
+/// Replies with the request's length, sleeps on "slow", exits on "die", and emits progress on "progress".
 const STAND_IN: &str = r#"
 import json, struct, sys, time
 read, write = sys.stdin.buffer, sys.stdout.buffer
@@ -149,6 +178,11 @@ while True:
         sys.exit(3)
     if body == b"slow":
         time.sleep(30)
+    if body == b"progress":
+        for done in (0.0, 5.0, 10.0):
+            reply = json.dumps({"progress": {"done_seconds": done, "total_seconds": 10.0}}).encode()
+            write.write(struct.pack("<Q", len(reply)) + reply)
+            write.flush()
     reply = json.dumps({"text": str(len(body)), "backend": "Stand-in"}).encode()
     write.write(struct.pack("<Q", len(reply)) + reply)
     write.flush()
@@ -176,6 +210,31 @@ fn engine_keeps_one_process_for_many_requests_and_recovers_when_it_dies() {
 
     engine.stop();
     assert!(!engine.running());
+}
+
+#[test]
+fn engine_forwards_progress_frames_before_the_final_reply() {
+    let Some(python) = python() else {
+        return eprintln!("skipped: no repository Python");
+    };
+    let launch = Command::new(&python, &["-c", STAND_IN]);
+    let mut engine = Engine::new(None);
+    let never = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let reply = engine
+        .transcribe_with_progress(b"progress".to_vec(), &launch, Duration::from_secs(20), &never, |progress| {
+            seen.push(progress);
+        })
+        .unwrap();
+    assert_eq!(reply.text, "8");
+    assert_eq!(
+        seen,
+        [
+            Progress { done_seconds: 0.0, total_seconds: 10.0 },
+            Progress { done_seconds: 5.0, total_seconds: 10.0 },
+            Progress { done_seconds: 10.0, total_seconds: 10.0 },
+        ]
+    );
 }
 
 #[test]

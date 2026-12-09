@@ -5,8 +5,8 @@
 `app/` is the Windows app, a Rust crate (`whisper-flow`, edition 2024) with a library of testable parts and a binary that wires them to Win32.
 
 - Library (`app/src/lib.rs`): `settings.rs` and `history.rs` handle storage (`settings.json`, `history.sqlite3`); `recordings.rs` writes the WAV files and purges them after 30 days; `engine.rs` runs the Whisper process and speaks its protocol; `typing.rs` plans and sends keyboard input; `log.rs` writes the log.
-- Binary: `main.rs` owns the hidden main window, the tray, single-instance handling and `--quit`/`--tray`. `app.rs` is the dictation controller. Native integration lives in `hotkeys.rs`, `audio.rs` (WASAPI via cpal), `overlay.rs` (the GDI indicator), `win.rs` and `webui.rs`.
-- `app/ui/index.html` is the whole settings and history window. It is embedded in the exe and shown in a WebView2 window that is created on open and destroyed on close.
+- Binary: `main.rs` owns the hidden main window, the tray, single-instance handling and `--quit`/`--tray`. `app.rs` is the dictation controller (including long-form file transcription). Native integration lives in `hotkeys.rs`, `audio.rs` (WASAPI via cpal), `overlay.rs` (the GDI indicator), `win.rs` and `webui.rs`.
+- `app/ui/index.html` is the Dictation, Transcribe, History, Dictionary and Settings window. It is embedded in the exe and shown in a WebView2 window that is created on open and destroyed on close. Long-form imports always keep a normalized WAV with the History entry for post analysis and **Transcribe again**.
 
 `local_dictation/` is the Python side of Whisper: `worker.py` (the `--stdio` engine and `--once`), `transcription.py` and `formatting.py`. `pyproject.toml` and `uv.lock` pin it to `faster-whisper`, and `.python-version` selects Python 3.11. `Start Local Dictation.cmd` builds the exe if it is missing, starts it and syncs the Python environment. `build_exe.cmd` builds the release exe into the repository root.
 

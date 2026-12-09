@@ -1,5 +1,6 @@
 import logging
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -10,6 +11,8 @@ from .formatting import dictionary_entries, format_transcript
 
 LOG = logging.getLogger(__name__)
 SAMPLE_RATE = 16_000
+# Media the long-form page may import. Everything is normalized to a 16-bit mono WAV for Whisper and history.
+MEDIA_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".mp4", ".mkv", ".webm", ".mov"}
 
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
@@ -137,12 +140,16 @@ class Transcriber:
             pieces.sort()
         return " ".join(text for _, _, text in pieces if text)
 
-    def transcribe(self, recording, settings, canceled):
+    def transcribe(self, recording, settings, canceled, on_progress=None):
         self.load(settings.model, settings.device)
         terms = dict.fromkeys(correct for _, correct in dictionary_entries(settings.vocabulary))
         hotwords = ", ".join(terms)[:500] or None
         chunks = []
-        for samples in audio_chunks(recording):
+        total_seconds = recording.frames / max(recording.sample_rate, 1)
+        longform = getattr(settings, "mode", "dictation") == "longform"
+        if on_progress and total_seconds > 0:
+            on_progress(0.0, total_seconds)
+        for samples, done_seconds in audio_chunks(recording):
             if canceled.is_set():
                 return "", self.device
             samples, quiet = clean_audio(samples, settings)
@@ -160,9 +167,88 @@ class Transcriber:
                 words = self.recognize(samples, quiet, hotwords, canceled)
             if words:
                 chunks.append(words)
+            if on_progress and total_seconds > 0:
+                on_progress(min(total_seconds, done_seconds), total_seconds)
         if canceled.is_set():
             return "", self.device
-        return format_transcript(" ".join(chunks), settings), self.device
+        joiner = "\n\n" if longform else " "
+        return format_transcript(joiner.join(chunks), settings), self.device
+
+
+def normalize_to_wav(source, destination):
+    """Copy or convert `source` into a 16-bit mono PCM WAV at `destination` for Whisper and history."""
+    source = Path(source)
+    destination = Path(destination)
+    suffix = source.suffix.casefold()
+    if suffix not in MEDIA_SUFFIXES:
+        raise ValueError(f"Unsupported media type: {source.suffix or '(none)'}")
+    if not source.is_file():
+        raise ValueError("The selected file could not be found.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".wav" and _is_pcm_mono_wav(source):
+        if source.resolve() != destination.resolve():
+            destination.write_bytes(source.read_bytes())
+        return
+    _decode_to_wav(source, destination)
+
+
+def _is_pcm_mono_wav(path):
+    with path.open("rb") as stream:
+        head = stream.read(12)
+        if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+            return False
+        while True:
+            chunk = stream.read(8)
+            if len(chunk) < 8:
+                return False
+            name, size = struct.unpack("<4sI", chunk)
+            if name == b"fmt ":
+                body = stream.read(size + (size & 1))
+                audio_format, channels, _, _, _, bits = struct.unpack("<HHIIHH", body[:16])
+                return (audio_format, channels, bits) == (1, 1, 16)
+            stream.seek(size + (size & 1), os.SEEK_CUR)
+
+
+def _decode_to_wav(source, destination):
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    try:
+        with av.open(str(source)) as container:
+            stream = next((item for item in container.streams if item.type == "audio"), None)
+            if stream is None:
+                raise ValueError("The selected file has no audio track.")
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=stream.rate or SAMPLE_RATE)
+            rate = resampler.rate
+            frames = 0
+            with temporary.open("wb") as out:
+                out.write(b"\0" * 44)
+                for packet in container.demux(stream):
+                    for frame in packet.decode():
+                        for converted in resampler.resample(frame):
+                            samples = converted.to_ndarray().ravel()
+                            out.write(samples.astype("<i2").tobytes())
+                            frames += len(samples)
+                for converted in resampler.resample(None):
+                    samples = converted.to_ndarray().ravel()
+                    out.write(samples.astype("<i2").tobytes())
+                    frames += len(samples)
+                if frames == 0:
+                    raise ValueError("The selected file has no audio samples.")
+                size = frames * 2
+                out.seek(0)
+                out.write(_wav_header(rate, size))
+        temporary.replace(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _wav_header(sample_rate, size):
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + size, b"WAVE", b"fmt ", 16,
+        1, 1, sample_rate, sample_rate * 2, 2, 16,
+        b"data", size,
+    )
 
 
 def missed_speech(speech, pieces, length, minimum=1.0, margin=0.25, padding=0.2):
@@ -303,6 +389,7 @@ def run_filter(samples, name, arguments):
 def audio_chunks(recording):
     rate = recording.sample_rate
     frames_available = recording.frames
+    done_frames = 0
     while frames_available:
         read_frames = min(frames_available, rate * 60)
         audio = recording.stream.read(read_frames * 2)
@@ -320,12 +407,14 @@ def audio_chunks(recording):
             samples = samples[:split]
 
         frames_available -= len(samples)
+        done_frames += len(samples)
+        done_seconds = done_frames / max(rate, 1)
         if rate != SAMPLE_RATE:
             resampler = av.AudioResampler(format="fltp", layout="mono", rate=SAMPLE_RATE)
             frame = av.AudioFrame.from_ndarray(samples.reshape(1, -1), format="s16", layout="mono")
             frame.sample_rate = rate
             frames = [*resampler.resample(frame), *resampler.resample(None)]
             if frames:
-                yield np.concatenate([item.to_ndarray().ravel() for item in frames])
+                yield np.concatenate([item.to_ndarray().ravel() for item in frames]), done_seconds
         else:
-            yield samples.astype(np.float32) / 32768.0
+            yield samples.astype(np.float32) / 32768.0, done_seconds

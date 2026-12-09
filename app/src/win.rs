@@ -1,6 +1,7 @@
-//! Small Win32 helpers: windows, focus, clipboard, processes and the keyboard state.
+//! Small Win32 helpers: windows, focus, clipboard, processes, file dialogs and the keyboard state.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HWND, POINT, RECT};
@@ -13,6 +14,9 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, MB_ICONERROR, MB_OK,
@@ -178,6 +182,53 @@ pub fn work_area(point: POINT) -> RECT {
         GetMonitorInfoW(monitor, &mut info);
         info.rcWork
     }
+}
+
+/// Ask for a media file to transcribe. Returns `None` when the user cancels.
+pub fn open_media_file(owner: HWND) -> Option<PathBuf> {
+    file_dialog(
+        owner,
+        true,
+        "Media files\0*.wav;*.mp3;*.m4a;*.flac;*.ogg;*.opus;*.mp4;*.mkv;*.webm;*.mov\0WAV\0*.wav\0All files\0*.*\0\0",
+        "",
+        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+    )
+}
+
+/// Ask where to write a UTF-8 transcript. Returns `None` when the user cancels.
+pub fn save_text_file(owner: HWND, suggested: &str) -> Option<PathBuf> {
+    file_dialog(
+        owner,
+        false,
+        "Text file\0*.txt\0All files\0*.*\0\0",
+        suggested,
+        OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+    )
+}
+
+fn file_dialog(owner: HWND, open: bool, filter: &str, suggested: &str, flags: u32) -> Option<PathBuf> {
+    let mut filter: Vec<u16> = filter.encode_utf16().collect();
+    let mut file = wide(suggested);
+    file.resize(32768, 0);
+    let title = wide(if open { "Choose a file to transcribe" } else { "Save transcript" });
+    let mut info = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_mut_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: flags,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: pointers stay alive for the dialog call; COMDLG32 writes into `file`.
+    let accepted = unsafe { (if open { GetOpenFileNameW(&mut info) } else { GetSaveFileNameW(&mut info) }) != 0 };
+    if !accepted {
+        return None;
+    }
+    let end = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
+    let path = String::from_utf16_lossy(&file[..end]);
+    if path.is_empty() { None } else { Some(PathBuf::from(path)) }
 }
 
 /// A recording file stem in local time, such as `20261204-101500-1a2b3c4d`.

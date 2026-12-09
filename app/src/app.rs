@@ -2,6 +2,7 @@
 //! the transcript is pasted, typed or copied. Everything here runs on the UI thread; slow work runs on
 //! threads that post an `Event` back.
 
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,7 +13,7 @@ use serde_json::{Map, Value, json};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-use whisper_flow::engine::{self, Engine, ProcessRunner, Setup, Transcription};
+use whisper_flow::engine::{self, Engine, ProcessRunner, Progress, Setup, Transcription};
 use whisper_flow::history::{History, Transcript};
 use whisper_flow::recordings::{self, PendingRecording, RETENTION_DAYS};
 use whisper_flow::settings::{self, CTRL_WINDOWS, MODELS, MOUSE4, Settings};
@@ -36,8 +37,10 @@ const IDLE_MILLISECONDS: u32 = 3 * 60 * 1000;
 pub enum Event {
     Recorded(Result<Recorded, String>),
     Transcribed(TranscriptionJob, Result<Transcription, engine::Error>),
+    Progress(Progress),
     StoredAudio(i64, Option<PathBuf>),
     Saved { copied: bool, inserted: bool, typing_error: Option<&'static str>, saved: bool },
+    LongformSaved { saved: bool },
     Updated(String, rusqlite::Result<bool>),
     History(Vec<Transcript>),
     Latest(String),
@@ -50,14 +53,20 @@ pub enum Event {
 pub enum TranscriptionJob {
     Dictation(PendingRecording),
     Again(i64, PathBuf),
+    /// Imported media normalized into this WAV, always kept with history for later analysis.
+    Longform(PendingRecording),
 }
 
 impl TranscriptionJob {
     fn path(&self) -> &std::path::Path {
         match self {
-            Self::Dictation(audio) => audio.path(),
+            Self::Dictation(audio) | Self::Longform(audio) => audio.path(),
             Self::Again(_, path) => path,
         }
+    }
+
+    fn longform(&self) -> bool {
+        matches!(self, Self::Longform(_))
     }
 }
 
@@ -133,6 +142,8 @@ pub struct App {
     closing: bool,
     feedback: (String, bool),
     ticks: u32,
+    /// File chosen on the Transcribe page, waiting for Start.
+    longform_source: Option<PathBuf>,
 }
 
 impl App {
@@ -180,6 +191,7 @@ impl App {
             closing: false,
             feedback: (String::new(), false),
             ticks: 0,
+            longform_source: None,
         };
         let settings = app.settings.clone();
         let problems = app.hotkeys.install(&settings.hold, &settings.toggle, settings.ctrl_windows_hold);
@@ -332,7 +344,7 @@ impl App {
             }
         } else {
             // The transcription sees the flag and stops Whisper's process.
-            self.set_feedback("Canceling dictation…", false, false);
+            self.set_feedback("Canceling transcription…", false, false);
         }
     }
 
@@ -397,16 +409,36 @@ impl App {
     fn transcribe(&self, job: TranscriptionJob) {
         let repo = self.repo.clone();
         let (settings, cancel, engine) = (self.source.clone(), self.cancel.clone(), self.engine.clone());
+        let longform = job.longform();
+        let source = self.longform_source.clone();
         thread::spawn(move || {
-            let result = transcribe(&Setup::discover(&repo), &settings, job.path(), &engine, &cancel);
+            let result = if longform {
+                let source = source.expect("long-form jobs keep their source path");
+                transcribe_longform(&Setup::discover(&repo), &settings, &source, job.path(), &engine, &cancel)
+            } else {
+                transcribe(&Setup::discover(&repo), &settings, job.path(), &engine, &cancel)
+            };
             post_event(Event::Transcribed(job, result));
         });
     }
 
     fn on_transcribed(&mut self, job: TranscriptionJob, result: Result<Transcription, engine::Error>) {
         let again = matches!(job, TranscriptionJob::Again(..));
-        let label = if again { "Re-transcription" } else { "Transcription" };
-        let canceled = if again { "Re-transcription canceled." } else { "Dictation canceled." };
+        let longform = job.longform();
+        let label = if again {
+            "Re-transcription"
+        } else if longform {
+            "Long-form transcription"
+        } else {
+            "Transcription"
+        };
+        let canceled = if again {
+            "Re-transcription canceled."
+        } else if longform {
+            "Long-form transcription canceled."
+        } else {
+            "Dictation canceled."
+        };
         if self.cancel.load(Ordering::SeqCst) {
             return self.finish(canceled, false, "");
         }
@@ -415,13 +447,14 @@ impl App {
             Err(engine::Error::Canceled) => return self.finish(canceled, false, ""),
             Err(engine::Error::Failed(reason)) => {
                 whisper_flow::log::error(&format!("{label} failed: {reason}"));
-                let notice = if again { "" } else { "Transcription failed" };
+                let notice = if again || longform { "" } else { "Transcription failed" };
                 return self.finish(&format!("{label} failed. {reason}"), true, notice);
             }
         };
         self.backend = transcription.backend;
         match job {
             TranscriptionJob::Again(id, _) => self.save_transcribed_again(id, transcription.text),
+            TranscriptionJob::Longform(audio) => self.finish_longform(transcription.text, audio),
             TranscriptionJob::Dictation(_) if transcription.text.is_empty() => {
                 self.finish("No speech detected. Check the microphone and try again.", false, "No speech detected")
             }
@@ -431,6 +464,105 @@ impl App {
                 self.deliver();
             }
         }
+    }
+
+    // ---- Long-form file transcription ---------------------------------------------------------
+
+    pub fn longform_picked(&mut self, path: Option<PathBuf>) {
+        let Some(path) = path else {
+            return;
+        };
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("Selected file").to_string();
+        self.longform_source = Some(path);
+        webui::send(&json!({"type": "longform-file", "name": name}));
+        self.set_feedback(&format!("Ready to transcribe {name}."), false, false);
+    }
+
+    pub fn longform_save_picked(&mut self, path: Option<PathBuf>, text: String) {
+        let Some(path) = path else {
+            return;
+        };
+        let path = if path.extension().is_none() { path.with_extension("txt") } else { path };
+        match fs::write(&path, text.as_bytes()) {
+            Ok(()) => self.set_feedback(&format!("Saved {}", path.display()), false, false),
+            Err(error) => self.set_feedback(&format!("Could not save the transcript: {error}"), true, false),
+        }
+    }
+
+    fn start_longform(&mut self) {
+        if self.closing || self.phase != Phase::Ready {
+            return;
+        }
+        let Some(source) = self.longform_source.clone() else {
+            return self.set_feedback("Choose a media file first.", true, false);
+        };
+        if !source.is_file() {
+            self.longform_source = None;
+            webui::send(&json!({"type": "longform-file", "name": ""}));
+            return self.set_feedback("The selected file could not be found.", true, false);
+        }
+        self.mode = Mode::Button;
+        self.source = self.settings.clone();
+        self.target = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.hotkeys.enable_cancel();
+        self.started = Instant::now();
+        self.set_phase(Phase::Processing);
+        self.set_feedback("Preparing audio for transcription…", false, false);
+        webui::send(&json!({"type": "longform-progress", "done": 0.0, "total": 0.0, "message": "Preparing audio…"}));
+        let pending = self.recordings.join("pending");
+        let save = pending.join(format!("{}.wav", win::recording_stem()));
+        // Create the parent folder now; the worker writes the WAV, which history then keeps.
+        let _ = fs::create_dir_all(&pending);
+        self.transcribe(TranscriptionJob::Longform(PendingRecording::new(save)));
+    }
+
+    fn finish_longform(&mut self, text: String, audio: PendingRecording) {
+        if text.is_empty() {
+            return self.finish("No speech detected in the selected file.", true, "");
+        }
+        self.set_latest(&text);
+        webui::send(&json!({"type": "longform-result", "text": text}));
+        // Always keep the normalized WAV with history so the file can be analyzed or transcribed again.
+        self.history_task(move |history| {
+            let saved = history.add_recording(&text, audio).is_ok();
+            post_event(Event::LongformSaved { saved });
+        });
+    }
+
+    fn on_longform_saved(&mut self, saved: bool) {
+        if saved {
+            self.send_history();
+            self.finish(
+                &format!(
+                    "Transcribed on {}. Transcript and audio are saved in History for {RETENTION_DAYS} days.",
+                    self.backend
+                ),
+                false,
+                "",
+            );
+        } else {
+            whisper_flow::log::error("Could not save long-form transcript history.");
+            self.finish("Transcribed, but the audio and history entry could not be saved.", true, "");
+        }
+    }
+
+    fn on_progress(&mut self, progress: Progress) {
+        if self.phase != Phase::Processing || !webui::is_open() {
+            return;
+        }
+        let message = if progress.total_seconds <= 0.0 {
+            "Transcribing…".to_string()
+        } else {
+            format!("Transcribing · {} / {}", format_clock(progress.done_seconds), format_clock(progress.total_seconds))
+        };
+        webui::send(&json!({
+            "type": "longform-progress",
+            "done": progress.done_seconds,
+            "total": progress.total_seconds,
+            "message": message,
+        }));
+        self.send_state(Some(("Transcribing", message.as_str())));
     }
 
     // ---- Delivery -----------------------------------------------------------------------------
@@ -820,6 +952,18 @@ impl App {
                     self.transcribe_again(id);
                 }
             }
+            "longform-pick" => {
+                if self.phase == Phase::Ready {
+                    self.deferred.push(Deferred::PickLongform);
+                }
+            }
+            "longform-start" => self.start_longform(),
+            "longform-save" => {
+                let text = message.get("text").and_then(Value::as_str).unwrap_or_default();
+                if !text.is_empty() {
+                    self.deferred.push(Deferred::SaveLongform(text.to_string()));
+                }
+            }
             "usage" => self.send_usage(),
             _ => {}
         }
@@ -868,6 +1012,7 @@ impl App {
         match event {
             Event::Recorded(result) => self.on_recorded(result),
             Event::Transcribed(job, result) => self.on_transcribed(job, result),
+            Event::Progress(progress) => self.on_progress(progress),
             Event::StoredAudio(id, audio) => self.on_stored_audio(id, audio),
             Event::Saved { copied, inserted, typing_error, saved } => {
                 if saved {
@@ -877,6 +1022,7 @@ impl App {
                 }
                 self.delivery_finished(copied, inserted, typing_error, saved);
             }
+            Event::LongformSaved { saved } => self.on_longform_saved(saved),
             Event::Updated(text, result) => self.on_transcript_updated(text, result),
             Event::History(rows) => webui::send(&json!({"type": "history", "rows": rows})),
             Event::Latest(text) => self.set_latest(&text),
@@ -956,6 +1102,39 @@ fn transcribe(
     engine.start(&launch)?;
     post_event(Event::Usage);
     engine.transcribe(body, &launch, timeout, cancel)
+}
+
+/// Normalize imported media into `save_wav`, then transcribe it with progress updates.
+fn transcribe_longform(
+    setup: &Setup,
+    settings: &Settings,
+    source: &std::path::Path,
+    save_wav: &std::path::Path,
+    engine: &Mutex<Engine>,
+    cancel: &AtomicBool,
+) -> Result<Transcription, engine::Error> {
+    let python = engine::prepare(setup, &ProcessRunner, cancel)?;
+    let launch = engine::worker_command(&python, &setup.repo, settings);
+    let unreadable =
+        |error: std::io::Error| engine::Error::Failed(format!("The media file could not be read: {error}"));
+    let body = engine::longform_request(settings, source, save_wav).map_err(unreadable)?;
+    // Duration is unknown until the worker finishes normalizing; budget from file size as a stand-in.
+    let estimate = fs::metadata(source).map(|meta| (meta.len() / 16_000).max(1)).unwrap_or(3_600).min(12 * 3_600);
+    let timeout = Duration::from_secs(600 + 3 * estimate);
+    let mut engine = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(engine::Error::Canceled);
+    }
+    engine.start(&launch)?;
+    post_event(Event::Usage);
+    engine.transcribe_with_progress(body, &launch, timeout, cancel, |progress| {
+        post_event(Event::Progress(progress));
+    })
+}
+
+fn format_clock(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 fn paste(target: Target) -> bool {

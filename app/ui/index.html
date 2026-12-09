@@ -114,6 +114,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
     Whisper flow
   </div>
   <button type="button" data-page="dictation" aria-current="page">Dictation</button>
+  <button type="button" data-page="transcribe">Transcribe</button>
   <button type="button" data-page="history">History</button>
   <button type="button" data-page="dictionary">Dictionary</button>
   <button type="button" data-page="settings">Settings</button>
@@ -142,6 +143,29 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
       <p class="transcript" id="latest" data-empty="Your most recent dictation will appear here."></p>
     </div>
     <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
+  </section>
+
+  <section id="transcribe" aria-labelledby="transcribe-title" hidden>
+    <header><h1 id="transcribe-title">Transcribe</h1><span class="pill" id="longform-status">Ready</span></header>
+    <p class="muted">Import a recording or video and turn it into text on this PC. The normalized audio is kept with History for later analysis.</p>
+    <div class="panel studio">
+      <h2 id="longform-title">Choose a file</h2>
+      <p class="muted" id="longform-details">WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM are supported.</p>
+      <div class="row center">
+        <button type="button" class="action" id="longform-pick">Choose file</button>
+        <button type="button" class="action primary" id="longform-start" disabled>Transcribe</button>
+        <button type="button" class="action" id="longform-cancel" hidden>Cancel</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="row">
+        <h2 class="spacer">Transcript</h2>
+        <button type="button" class="action" id="longform-copy" disabled>Copy</button>
+        <button type="button" class="action" id="longform-save" disabled>Save as text</button>
+      </div>
+      <p class="transcript" id="longform-transcript" data-empty="The transcript will appear here." style="max-height:42vh;overflow:auto"></p>
+    </div>
+    <p class="feedback" data-mirror role="status" aria-live="polite"></p>
   </section>
 
   <section id="history" aria-labelledby="history-title" hidden>
@@ -207,7 +231,8 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
         <h2>Transcripts</h2>
         <label class="check"><input type="checkbox" name="auto_paste"> Paste automatically into the app I started in</label>
         <label class="check"><input type="checkbox" name="remote_typing"> Type with keyboard instead of paste (Chrome Remote Desktop)</label>
-        <label class="check"><input type="checkbox" name="keep_history"> Save new transcripts in local history</label>
+        <label class="check"><input type="checkbox" name="keep_history"> Save new dictation transcripts in local history</label>
+        <p class="muted" id="longform-retention">Long-form imports always save their transcript and normalized audio so you can analyze or transcribe them again.</p>
         <label class="check"><input type="checkbox" name="clean_fillers"> Remove ‘um’ and ‘uh’</label>
         <label class="check"><input type="checkbox" name="spoken_breaks"> Turn ‘new line’ and ‘new paragraph’ into line breaks</label>
         <label class="check"><input type="checkbox" name="show_indicator"> Show a recording indicator over other apps</label>
@@ -234,7 +259,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
 "use strict";
 const $ = (id) => document.getElementById(id);
 const send = (message) => window.ipc.postMessage(JSON.stringify(message));
-const state = { phase: "ready", latest: "", rows: [], selected: null, levels: [] };
+const state = { phase: "ready", latest: "", rows: [], selected: null, levels: [], longformFile: "", longformText: "", retention: 30 };
 
 // Pages
 const pages = [...document.querySelectorAll("nav button")];
@@ -277,6 +302,30 @@ function drawLevel(level) {
 $("record").addEventListener("click", () => send({ type: "record" }));
 $("cancel").addEventListener("click", () => send({ type: "cancel" }));
 $("copy-latest").addEventListener("click", () => send({ type: "copy", text: state.latest }));
+
+// Long-form file transcription
+function renderLongform() {
+  const busy = state.phase !== "ready";
+  $("longform-pick").disabled = busy;
+  $("longform-start").disabled = busy || !state.longformFile;
+  $("longform-cancel").hidden = state.phase === "ready";
+  $("longform-copy").disabled = !state.longformText;
+  $("longform-save").disabled = !state.longformText;
+  if (state.phase === "ready" && state.longformFile) {
+    $("longform-title").textContent = state.longformFile;
+    $("longform-details").textContent = "Click Transcribe to run Whisper on this PC. Esc cancels.";
+    $("longform-status").textContent = "File ready";
+  } else if (state.phase === "ready") {
+    $("longform-title").textContent = "Choose a file";
+    $("longform-details").textContent = "WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM are supported.";
+    $("longform-status").textContent = "Ready";
+  }
+}
+$("longform-pick").addEventListener("click", () => send({ type: "longform-pick" }));
+$("longform-start").addEventListener("click", () => send({ type: "longform-start" }));
+$("longform-cancel").addEventListener("click", () => send({ type: "cancel" }));
+$("longform-copy").addEventListener("click", () => send({ type: "copy", text: state.longformText }));
+$("longform-save").addEventListener("click", () => send({ type: "longform-save", text: state.longformText }));
 
 // History
 function renderHistory() {
@@ -355,7 +404,9 @@ window.receive = (message) => {
       }
       form.elements.device.value = settings.device;
       $("vocabulary").value = settings.vocabulary;
+      state.retention = message.retention;
       $("again").title = `Run the stored recording through Whisper again. Recordings are kept for ${message.retention} days.`;
+      $("longform-retention").textContent = `Long-form imports always save their transcript and normalized audio for ${message.retention} days so you can analyze or transcribe them again.`;
       break;
     }
     case "state": {
@@ -372,8 +423,23 @@ window.receive = (message) => {
       if (message.phase === "ready") drawIdle();
       if (message.phase === "processing") [...wave.children].forEach((bar) => { bar.style.height = ""; });
       selectEntry(state.selected);
+      renderLongform();
       break;
     }
+    case "longform-file":
+      state.longformFile = message.name || "";
+      renderLongform();
+      break;
+    case "longform-progress":
+      $("longform-status").textContent = "Transcribing";
+      $("longform-title").textContent = message.message || "Transcribing…";
+      $("longform-details").textContent = "Audio is being saved for History. Press Esc to cancel.";
+      break;
+    case "longform-result":
+      state.longformText = message.text || "";
+      $("longform-transcript").textContent = state.longformText;
+      renderLongform();
+      break;
     case "level": drawLevel(message.value); break;
     case "latest":
       state.latest = message.text;

@@ -59,6 +59,10 @@ pub enum Deferred {
     TrayMenu,
     Tooltip,
     Quit,
+    /// Native open dialog for the long-form Transcribe page.
+    PickLongform,
+    /// Native save dialog for a finished long-form transcript.
+    SaveLongform(String),
 }
 
 thread_local! {
@@ -269,6 +273,14 @@ fn run_deferred(actions: Vec<Deferred>) {
                 }
                 // SAFETY: our own window; WM_DESTROY ends the message loop.
                 unsafe { DestroyWindow(main) };
+            }
+            Deferred::PickLongform => {
+                let path = win::open_media_file(main);
+                with_app(|app| app.longform_picked(path));
+            }
+            Deferred::SaveLongform(text) => {
+                let path = win::save_text_file(main, "transcript.txt");
+                with_app(|app| app.longform_save_picked(path, text));
             }
         }
     }

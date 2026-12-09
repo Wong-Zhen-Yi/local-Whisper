@@ -4,8 +4,10 @@
 //!
 //! Protocol: each request is a frame on the worker's stdin (an 8-byte little-endian length, then one JSON
 //! header line naming the 16-bit mono WAV file in `audio`; Whisper streams the file from disk, so a long
-//! dictation never sits in memory). Each reply is a frame on its stdout holding `{"text": ..., "backend":
-//! ...}` or `{"error": ...}`. Closing stdin ends the worker.
+//! dictation never sits in memory). Long-form requests also set `"mode": "longform"` and `"save_wav"` so
+//! the worker normalizes imported media into a WAV kept for history. Each reply is a frame on its stdout
+//! holding either progress (`{"progress": {"done_seconds": N, "total_seconds": T}}`), a final
+//! `{"text": ..., "backend": ...}`, or `{"error": ...}`. Closing stdin ends the worker.
 
 use std::env;
 use std::fmt;
@@ -165,13 +167,41 @@ fn header(settings: &Settings, path: &str) -> Value {
     })
 }
 
+fn portable_path(path: &Path) -> io::Result<String> {
+    display_path(&fs::canonicalize(path)?)
+}
+
+/// Absolute path suitable for the worker. Creates parent folders when the file does not exist yet.
+fn portable_path_for_output(path: &Path) -> io::Result<String> {
+    if let Ok(path) = fs::canonicalize(path) {
+        return display_path(&path);
+    }
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { env::current_dir()?.join(path) };
+    let parent = absolute.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unreadable path"))?;
+    fs::create_dir_all(parent)?;
+    let name = absolute.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unreadable path"))?;
+    display_path(&fs::canonicalize(parent)?.join(name))
+}
+
+fn display_path(path: &Path) -> io::Result<String> {
+    let path = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unreadable path"))?;
+    // Python opens the plain path, without the `\\?\` prefix canonicalize adds on Windows.
+    Ok(path.strip_prefix(r"\\?\").unwrap_or(path).to_string())
+}
+
 /// A request body naming the WAV file in its JSON header line.
 pub fn request(settings: &Settings, wav: &Path) -> io::Result<Vec<u8>> {
-    let wav = fs::canonicalize(wav)?;
-    let path = wav.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unreadable path"))?;
-    // Python opens the plain path, without the `\\?\` prefix canonicalize adds on Windows.
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let mut body = serde_json::to_vec(&header(settings, path))?;
+    let mut body = serde_json::to_vec(&header(settings, &portable_path(wav)?))?;
+    body.push(b'\n');
+    Ok(body)
+}
+
+/// A long-form request: import `source` media, write a keepable WAV to `save_wav`, then transcribe it.
+pub fn longform_request(settings: &Settings, source: &Path, save_wav: &Path) -> io::Result<Vec<u8>> {
+    let mut value = header(settings, &portable_path(source)?);
+    value["mode"] = json!("longform");
+    value["save_wav"] = json!(portable_path_for_output(save_wav)?);
+    let mut body = serde_json::to_vec(&value)?;
     body.push(b'\n');
     Ok(body)
 }
@@ -184,15 +214,39 @@ pub fn frame(data: &[u8]) -> Vec<u8> {
     framed
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Progress {
+    pub done_seconds: f64,
+    pub total_seconds: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Frame {
+    Progress(Progress),
+    Done(Transcription),
+}
+
 pub fn parse_reply(reply: &[u8]) -> Result<Transcription, Error> {
+    match parse_frame(reply)? {
+        Frame::Done(transcription) => Ok(transcription),
+        Frame::Progress(_) => Err(Error::Failed("Whisper sent progress instead of a final reply.".into())),
+    }
+}
+
+pub fn parse_frame(reply: &[u8]) -> Result<Frame, Error> {
     let unreadable = || Error::Failed("Whisper sent an unreadable reply.".into());
     let reply: Value = serde_json::from_slice(reply).map_err(|_| unreadable())?;
     if let Some(error) = reply.get("error").and_then(Value::as_str) {
         return Err(Error::Failed(error.to_string()));
     }
+    if let Some(progress) = reply.get("progress") {
+        let done_seconds = progress.get("done_seconds").and_then(Value::as_f64).ok_or_else(unreadable)?;
+        let total_seconds = progress.get("total_seconds").and_then(Value::as_f64).ok_or_else(unreadable)?;
+        return Ok(Frame::Progress(Progress { done_seconds, total_seconds }));
+    }
     let text = reply.get("text").and_then(Value::as_str).ok_or_else(unreadable)?;
     let backend = reply.get("backend").and_then(Value::as_str).unwrap_or("Unknown");
-    Ok(Transcription { text: text.to_string(), backend: backend.to_string() })
+    Ok(Frame::Done(Transcription { text: text.to_string(), backend: backend.to_string() }))
 }
 
 /// The worker in its persistent mode, loading `settings`' model as it starts.
@@ -313,13 +367,25 @@ impl Engine {
     }
 
     /// Transcribe one request body, starting the worker with `launch` if it is not running. Canceling
-    /// or running out of time stops the worker, so the next request starts a fresh one.
+    /// or running out of time stops the worker, so the next request starts a fresh one. Intermediate
+    /// progress frames call `on_progress` and are otherwise ignored.
     pub fn transcribe(
         &mut self,
         body: Vec<u8>,
         launch: &Command,
         timeout: Duration,
         cancel: &AtomicBool,
+    ) -> Result<Transcription, Error> {
+        self.transcribe_with_progress(body, launch, timeout, cancel, |_| {})
+    }
+
+    pub fn transcribe_with_progress(
+        &mut self,
+        body: Vec<u8>,
+        launch: &Command,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(Progress),
     ) -> Result<Transcription, Error> {
         // Canceled or quitting before the request: don't start a worker only to kill it.
         if cancel.load(Ordering::SeqCst) {
@@ -336,7 +402,10 @@ impl Engine {
         loop {
             let worker = self.worker.as_mut().expect("running until stopped");
             match worker.replies.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(reply)) => return parse_reply(&reply),
+                Ok(Ok(reply)) => match parse_frame(&reply)? {
+                    Frame::Done(transcription) => return Ok(transcription),
+                    Frame::Progress(progress) => on_progress(progress),
+                },
                 Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                     self.stop();
                     return Err(self.stopped());

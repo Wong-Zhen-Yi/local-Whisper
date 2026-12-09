@@ -1,4 +1,4 @@
-//! The Dictation, History, Dictionary and Settings window: an HTML page in WebView2. It exists only while
+//! The Dictation, Transcribe, History, Dictionary and Settings window: an HTML page in WebView2. It exists only while
 //! open; closing it destroys the WebView and its browser processes, so the tray costs nothing extra.
 //!
 //! The page talks to the app with JSON messages: `window.ipc.postMessage(...)` towards Rust, and

@@ -4,6 +4,10 @@ A request is one JSON header line (`{"version": 1, "settings": {...}}`) followed
 file, or only the header line with the WAV file's path in `"audio"`, which is then streamed from disk. A
 reply is `{"text": ..., "backend": ...}`, or `{"error": ...}`.
 
+Long-form requests set `"mode": "longform"` and `"save_wav": "<path>"`. The worker copies or converts the
+named media into that 16-bit mono WAV (kept for history and re-transcription), may emit progress frames
+`{"progress": {"done_seconds": N, "total_seconds": T}}`, then the final text reply.
+
 `--once` reads one request from stdin, prints the reply and exits. Errors go to stderr with a non-zero
 exit code.
 
@@ -28,7 +32,7 @@ from types import SimpleNamespace
 LOG = logging.getLogger("local_dictation.worker")
 MAX_PAYLOAD = 1 << 30
 DEFAULTS = {"model": "small", "device": "auto", "vocabulary": "", "clean_fillers": True, "spoken_breaks": False,
-            "noise_reduction": True, "auto_gain": True}
+            "noise_reduction": True, "auto_gain": True, "mode": "dictation"}
 
 
 def cache_dir():
@@ -65,7 +69,13 @@ def open_wav(stream):
 @contextmanager
 def open_request(payload):
     """Split a request into settings and the recording, read from the WAV after the header line or from
-    the file the header names in `audio`."""
+    the file the header names in `audio`.
+
+    Long-form requests may name any supported media in `audio` and a destination WAV in `save_wav`. The
+    media is normalized into that WAV first so the app can keep it for history and later analysis.
+    """
+    from .transcription import normalize_to_wav
+
     line, separator, wav = payload.partition(b"\n")
     if not separator:
         raise ValueError("The request has no header line.")
@@ -73,7 +83,16 @@ def open_request(payload):
     if header.get("version") != 1:
         raise ValueError("Unsupported request version.")
     values = {**DEFAULTS, **{key: value for key, value in header.get("settings", {}).items() if key in DEFAULTS}}
-    with (open(header["audio"], "rb") if header.get("audio") else io.BytesIO(wav)) as stream:
+    if header.get("mode") in ("dictation", "longform"):
+        values["mode"] = header["mode"]
+    source = header.get("audio")
+    save_wav = header.get("save_wav")
+    if save_wav:
+        if not source:
+            raise ValueError("A long-form request needs an audio path.")
+        normalize_to_wav(Path(source), Path(save_wav))
+        source = save_wav
+    with (open(source, "rb") if source else io.BytesIO(wav)) as stream:
         rate, frames = open_wav(stream)
         yield SimpleNamespace(**values), SimpleNamespace(stream=stream, sample_rate=rate, frames=frames)
 
@@ -84,11 +103,11 @@ def new_transcriber():
     return Transcriber(cache_dir())
 
 
-def transcribe_request(payload, transcriber=None):
+def transcribe_request(payload, transcriber=None, on_progress=None):
     with open_request(payload) as (settings, recording):
         if transcriber is None:
             transcriber = new_transcriber()
-        text, backend = transcriber.transcribe(recording, settings, threading.Event())
+        text, backend = transcriber.transcribe(recording, settings, threading.Event(), on_progress)
     return {"text": text, "backend": backend or "Unknown", "host": socket.gethostname()}
 
 
@@ -138,7 +157,14 @@ def serve_stdio(model, device):
         if payload is None:
             return
         try:
-            reply = transcribe_request(payload, transcriber)
+            def progress(done_seconds, total_seconds):
+                data = json.dumps({
+                    "progress": {"done_seconds": done_seconds, "total_seconds": total_seconds},
+                }).encode()
+                replies.write(struct.pack("<Q", len(data)) + data)
+                replies.flush()
+
+            reply = transcribe_request(payload, transcriber, progress)
         except Exception as error:
             LOG.exception("Dictation request failed.")
             reply = {"error": str(error) or type(error).__name__}
