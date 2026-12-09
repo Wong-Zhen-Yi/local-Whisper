@@ -62,6 +62,7 @@ h2 { font-size: 17px; font-weight: 650; margin: 0; }
 @media (prefers-reduced-motion: reduce) { .wave.processing i { animation: none; height: 20px; } }
 
 .row { display: flex; gap: 8px; align-items: center; }
+.row.wrap { flex-wrap: wrap; }
 .row.end { justify-content: flex-end; }
 .row.center { justify-content: center; }
 .spacer { flex: 1; }
@@ -147,14 +148,16 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
 
   <section id="transcribe" aria-labelledby="transcribe-title" hidden>
     <header><h1 id="transcribe-title">Transcribe</h1><span class="pill" id="longform-status">Ready</span></header>
-    <p class="muted">Import a recording or video and turn it into text on this PC. The normalized audio is kept with History for later analysis.</p>
+    <p class="muted">Record a meeting, podcast, or earnings call, or transcribe a recording you already have. The transcript stays on this page.</p>
     <div class="panel studio">
-      <h2 id="longform-title">Choose a file</h2>
-      <p class="muted" id="longform-details">WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM are supported.</p>
-      <div class="row center">
+      <div class="wave" id="session-wave" aria-hidden="true"></div>
+      <h2 id="longform-title">Record or choose a file</h2>
+      <p class="muted" id="longform-details">WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM can be transcribed after the fact.</p>
+      <div class="row center wrap">
+        <button type="button" class="action primary" id="session-record">Record</button>
         <button type="button" class="action" id="longform-pick">Choose file</button>
-        <button type="button" class="action primary" id="longform-start" disabled>Transcribe</button>
-        <button type="button" class="action" id="longform-cancel" hidden>Cancel</button>
+        <button type="button" class="action" id="longform-start" disabled>Transcribe</button>
+        <button type="button" class="action" id="longform-cancel" hidden>Discard</button>
       </div>
     </div>
     <div class="panel">
@@ -232,7 +235,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
         <label class="check"><input type="checkbox" name="auto_paste"> Paste automatically into the app I started in</label>
         <label class="check"><input type="checkbox" name="remote_typing"> Type with keyboard instead of paste (Chrome Remote Desktop)</label>
         <label class="check"><input type="checkbox" name="keep_history"> Save new dictation transcripts in local history</label>
-        <p class="muted" id="longform-retention">Long-form imports always save their transcript and normalized audio so you can analyze or transcribe them again.</p>
+        <p class="muted" id="longform-retention">Meeting recordings and imported files keep their audio, so you can transcribe them later.</p>
         <label class="check"><input type="checkbox" name="clean_fillers"> Remove ‘um’ and ‘uh’</label>
         <label class="check"><input type="checkbox" name="spoken_breaks"> Turn ‘new line’ and ‘new paragraph’ into line breaks</label>
         <label class="check"><input type="checkbox" name="show_indicator"> Show a recording indicator over other apps</label>
@@ -259,7 +262,11 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
 "use strict";
 const $ = (id) => document.getElementById(id);
 const send = (message) => window.ipc.postMessage(JSON.stringify(message));
-const state = { phase: "ready", latest: "", rows: [], selected: null, levels: [], longformFile: "", longformText: "", retention: 30 };
+const state = {
+  phase: "ready", activity: "dictation", latest: "", rows: [], selected: null, levels: [],
+  longformFile: "", longformText: "", sessionId: null, sessionLabel: "", sessionClock: "00:00",
+  saving: false, progressTitle: false, retention: 30,
+};
 
 // Pages
 const pages = [...document.querySelectorAll("nav button")];
@@ -277,50 +284,94 @@ for (const button of pages) button.addEventListener("click", () => showPage(butt
 // Waveform: 45 bars, driven by level messages while recording and by CSS while transcribing.
 const BARS = 45;
 const wave = $("wave");
-for (let index = 0; index < BARS; index++) {
-  const bar = document.createElement("i");
-  bar.style.setProperty("--i", index);
-  wave.append(bar);
-}
+const sessionWave = $("session-wave");
 const envelope = (index) => Math.sin(Math.PI * (index + 1) / (BARS + 1)) ** 0.75;
-function drawIdle() {
-  [...wave.children].forEach((bar, index) => {
+function buildWave(target) {
+  for (let index = 0; index < BARS; index++) {
+    const bar = document.createElement("i");
+    bar.style.setProperty("--i", index);
+    target.append(bar);
+  }
+}
+function drawIdle(target) {
+  [...target.children].forEach((bar, index) => {
     const pattern = 0.3 + 0.7 * Math.abs(Math.sin(index * 0.42) * Math.cos(index * 0.16));
     bar.style.height = `${4 + pattern * envelope(index) * 48}px`;
   });
 }
 function drawLevel(level) {
+  const target = state.activity === "session" && state.phase === "recording" ? sessionWave : wave;
   state.levels = [...state.levels.slice(-(BARS - 1)), level];
   const offset = BARS - state.levels.length;
-  [...wave.children].forEach((bar, index) => {
+  [...target.children].forEach((bar, index) => {
     const value = index >= offset ? state.levels[index - offset] : 0;
     bar.style.height = `${4 + value * 72 * envelope(index)}px`;
   });
 }
+buildWave(wave);
+buildWave(sessionWave);
+drawIdle(wave);
+drawIdle(sessionWave);
 
 // Dictation
 $("record").addEventListener("click", () => send({ type: "record" }));
 $("cancel").addEventListener("click", () => send({ type: "cancel" }));
 $("copy-latest").addEventListener("click", () => send({ type: "copy", text: state.latest }));
 
-// Long-form file transcription
+// Long-form recording and file transcription. Separate from dictation: nothing is pasted into another app.
 function renderLongform() {
-  const busy = state.phase !== "ready";
-  $("longform-pick").disabled = busy;
-  $("longform-start").disabled = busy || !state.longformFile;
-  $("longform-cancel").hidden = state.phase === "ready";
+  const sessionRecording = state.activity === "session" && state.phase === "recording";
+  const dictationBusy = state.phase !== "ready" && state.activity === "dictation";
+  const transcribing = state.phase === "processing" && !state.saving && !dictationBusy;
+  const hasTarget = Boolean(state.longformFile || state.sessionId);
+  $("session-record").disabled = state.phase !== "ready" && !sessionRecording;
+  $("session-record").textContent = sessionRecording ? "Stop recording" : "Record";
+  $("session-record").classList.toggle("primary", sessionRecording || (state.phase === "ready" && !hasTarget));
+  $("longform-pick").disabled = state.phase !== "ready";
+  $("longform-start").disabled = state.phase !== "ready" || !hasTarget;
+  $("longform-start").classList.toggle("primary", state.phase === "ready" && hasTarget);
+  $("longform-cancel").hidden = state.phase === "ready" || dictationBusy;
+  $("longform-cancel").textContent = sessionRecording || state.saving ? "Discard" : "Cancel";
   $("longform-copy").disabled = !state.longformText;
   $("longform-save").disabled = !state.longformText;
-  if (state.phase === "ready" && state.longformFile) {
+  sessionWave.className = `wave${sessionRecording ? " recording" : transcribing ? " processing" : ""}`;
+  if (!sessionRecording && !transcribing) drawIdle(sessionWave);
+  if (transcribing) [...sessionWave.children].forEach((bar) => { bar.style.height = ""; });
+  if (sessionRecording) {
+    $("longform-title").textContent = state.sessionClock || "00:00";
+    $("longform-details").textContent = "Stop keeps this recording on this PC. Discard throws it away.";
+    $("longform-status").textContent = "Recording";
+  } else if (state.saving) {
+    $("longform-title").textContent = "Saving recording";
+    $("longform-details").textContent = "You can transcribe it when saving finishes, or later from History.";
+    $("longform-status").textContent = "Saving";
+  } else if (dictationBusy) {
+    $("longform-title").textContent = "Dictation is in progress";
+    $("longform-details").textContent = "Finish dictation before recording or transcribing here.";
+    $("longform-status").textContent = "Busy";
+  } else if (transcribing) {
+    $("longform-status").textContent = "Transcribing";
+    if (!state.progressTitle) {
+      $("longform-title").textContent = "Preparing audio…";
+      $("longform-details").textContent = "Whisper runs on this PC. The transcript stays on this page. Press Esc to cancel.";
+    }
+  } else if (state.longformFile) {
     $("longform-title").textContent = state.longformFile;
-    $("longform-details").textContent = "Click Transcribe to run Whisper on this PC. Esc cancels.";
+    $("longform-details").textContent = state.sessionId
+      ? "Click Transcribe for this file. The meeting recording is in History."
+      : "Click Transcribe to run Whisper on this file. The transcript stays on this page.";
     $("longform-status").textContent = "File ready";
-  } else if (state.phase === "ready") {
-    $("longform-title").textContent = "Choose a file";
-    $("longform-details").textContent = "WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM are supported.";
+  } else if (state.sessionId) {
+    $("longform-title").textContent = state.sessionLabel || "Recording ready";
+    $("longform-details").textContent = "Click Transcribe now, or leave it in History and transcribe it later.";
+    $("longform-status").textContent = "Recording ready";
+  } else {
+    $("longform-title").textContent = "Record or choose a file";
+    $("longform-details").textContent = "WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM can be transcribed after the fact.";
     $("longform-status").textContent = "Ready";
   }
 }
+$("session-record").addEventListener("click", () => send({ type: "session-record" }));
 $("longform-pick").addEventListener("click", () => send({ type: "longform-pick" }));
 $("longform-start").addEventListener("click", () => send({ type: "longform-start" }));
 $("longform-cancel").addEventListener("click", () => send({ type: "cancel" }));
@@ -339,7 +390,8 @@ function renderHistory() {
     time.dateTime = row.created_at;
     time.textContent = format.format(new Date(row.created_at));
     const snippet = document.createElement("span");
-    snippet.textContent = row.body.split(/\s+/).join(" ");
+    const pending = row.kind === "session" && !row.body.trim();
+    snippet.textContent = pending ? "Not transcribed yet" : row.body.split(/\s+/).join(" ");
     label.append(input, time, snippet);
     input.addEventListener("change", () => selectEntry(row.id));
     entries.append(label);
@@ -351,14 +403,26 @@ function renderHistory() {
 function selectEntry(id) {
   state.selected = id;
   const row = state.rows.find((item) => item.id === id);
-  $("history-preview").textContent = row ? row.body : "";
+  const pending = Boolean(row && row.kind === "session" && !row.body.trim());
+  $("history-preview").textContent = !row ? "" : pending
+    ? "Not transcribed yet. Use Transcribe to run Whisper on the saved recording."
+    : row.body;
+  $("again").textContent = pending ? "Transcribe" : "Transcribe again";
   const input = document.querySelector(`#entries input[value="${id}"]`);
   if (input) input.checked = true;
-  for (const button of ["delete", "again", "copy-selected"]) $(button).disabled = !row || (button === "again" && state.phase !== "ready");
+  for (const button of ["delete", "again", "copy-selected"]) {
+    $(button).disabled = !row || (button === "again" && state.phase !== "ready") || (button === "copy-selected" && pending);
+  }
 }
 $("delete").addEventListener("click", () => state.selected !== null && send({ type: "delete", id: state.selected }));
-$("again").addEventListener("click", () => state.selected !== null && send({ type: "again", id: state.selected }));
-$("copy-selected").addEventListener("click", () => send({ type: "copy", text: $("history-preview").textContent }));
+$("again").addEventListener("click", () => {
+  const row = state.rows.find((item) => item.id === state.selected);
+  if (row) send({ type: "again", id: row.id, session: row.kind === "session" });
+});
+$("copy-selected").addEventListener("click", () => {
+  const row = state.rows.find((item) => item.id === state.selected);
+  if (row && row.body.trim()) send({ type: "copy", text: row.body });
+});
 $("confirm-clear").addEventListener("close", (event) => {
   if (event.target.returnValue === "clear") send({ type: "clear" });
   event.target.returnValue = "";
@@ -405,23 +469,43 @@ window.receive = (message) => {
       form.elements.device.value = settings.device;
       $("vocabulary").value = settings.vocabulary;
       state.retention = message.retention;
-      $("again").title = `Run the stored recording through Whisper again. Recordings are kept for ${message.retention} days.`;
-      $("longform-retention").textContent = `Long-form imports always save their transcript and normalized audio for ${message.retention} days so you can analyze or transcribe them again.`;
+      $("again").title = `Transcribe a saved recording. Recordings are kept for ${message.retention} days.`;
+      $("longform-retention").textContent = `Meeting recordings and imported files keep their audio for ${message.retention} days, so you can transcribe them later.`;
       break;
     }
     case "state": {
       state.phase = message.phase;
-      $("status").textContent = message.status;
-      $("state-title").textContent = message.title;
-      $("state-details").textContent = message.details;
-      $("record").textContent = message.phase === "recording" ? "Stop & transcribe" : "Start dictation";
-      $("record").disabled = message.phase === "processing";
-      $("cancel").hidden = message.phase === "ready";
+      state.activity = message.activity || "dictation";
+      state.saving = Boolean(message.saving);
+      if ("sessionId" in message) state.sessionId = message.sessionId;
+      state.sessionLabel = message.sessionLabel || "";
+      if (message.phase !== "processing") state.progressTitle = false;
+      const dictationOwns = state.activity === "dictation";
+      if (dictationOwns) {
+        $("status").textContent = message.status;
+        $("state-title").textContent = message.title;
+        $("state-details").textContent = message.details;
+        $("record").textContent = message.phase === "recording" ? "Stop & transcribe" : "Start dictation";
+        $("record").disabled = message.phase === "processing";
+        $("cancel").hidden = message.phase === "ready";
+        wave.className = `wave ${message.phase}`;
+        if (message.phase !== "recording") state.levels = [];
+        if (message.phase === "ready") drawIdle(wave);
+        if (message.phase === "processing") [...wave.children].forEach((bar) => { bar.style.height = ""; });
+      } else {
+        $("status").textContent = message.phase === "recording" ? "Session recording" : "Transcribe is busy";
+        $("state-title").textContent = "Ready to dictate";
+        $("state-details").textContent = message.phase === "recording"
+          ? "A recording is in progress on Transcribe. Dictation resumes when you stop it."
+          : "Transcribe is using Whisper. Dictation resumes when it finishes.";
+        $("record").textContent = "Start dictation";
+        $("record").disabled = true;
+        $("cancel").hidden = true;
+        wave.className = "wave";
+        state.levels = [];
+        drawIdle(wave);
+      }
       $("apply").disabled = message.phase !== "ready";
-      wave.className = `wave ${message.phase}`;
-      if (message.phase !== "recording") state.levels = [];
-      if (message.phase === "ready") drawIdle();
-      if (message.phase === "processing") [...wave.children].forEach((bar) => { bar.style.height = ""; });
       selectEntry(state.selected);
       renderLongform();
       break;
@@ -430,10 +514,15 @@ window.receive = (message) => {
       state.longformFile = message.name || "";
       renderLongform();
       break;
+    case "session-clock":
+      state.sessionClock = message.text || "00:00";
+      if (state.activity === "session" && state.phase === "recording") $("longform-title").textContent = state.sessionClock;
+      break;
     case "longform-progress":
+      state.progressTitle = true;
       $("longform-status").textContent = "Transcribing";
       $("longform-title").textContent = message.message || "Transcribing…";
-      $("longform-details").textContent = "Audio is being saved for History. Press Esc to cancel.";
+      $("longform-details").textContent = "The transcript stays on this page. Press Esc to cancel.";
       break;
     case "longform-result":
       state.longformText = message.text || "";
@@ -464,7 +553,6 @@ window.receive = (message) => {
   }
 };
 
-drawIdle();
 send({ type: "ready" });
 </script>
 </body>

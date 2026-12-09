@@ -206,6 +206,15 @@ pub fn longform_request(settings: &Settings, source: &Path, save_wav: &Path) -> 
     Ok(body)
 }
 
+/// Transcribe a WAV that is already stored, with long-form paragraphs and progress, without copying it.
+pub fn longform_wav_request(settings: &Settings, wav: &Path) -> io::Result<Vec<u8>> {
+    let mut value = header(settings, &portable_path(wav)?);
+    value["mode"] = json!("longform");
+    let mut body = serde_json::to_vec(&value)?;
+    body.push(b'\n');
+    Ok(body)
+}
+
 /// `data` behind its 8-byte little-endian length.
 pub fn frame(data: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(8 + data.len());

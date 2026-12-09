@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use whisper_flow::engine::{
-    Command, Engine, Error, Frame, Output, Progress, RunError, Runner, Setup, frame, longform_request, parse_frame,
-    parse_reply, prepare, request, worker_command,
+    Command, Engine, Error, Frame, Output, Progress, RunError, Runner, Setup, frame, longform_request,
+    longform_wav_request, parse_frame, parse_reply, prepare, request, worker_command,
 };
 use whisper_flow::settings::Settings;
 
@@ -118,6 +118,18 @@ fn longform_request_names_source_and_destination_wav() {
     assert!(PathBuf::from(value["audio"].as_str().unwrap()).ends_with("talk.mp3"));
     assert!(PathBuf::from(value["save_wav"].as_str().unwrap()).ends_with("keep.wav"));
     assert!(save.parent().unwrap().is_dir());
+}
+
+#[test]
+fn longform_wav_request_marks_a_stored_recording_without_copying_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("meeting.wav");
+    fs::write(&wav, b"RIFF").unwrap();
+    let body = longform_wav_request(&Settings::default(), &wav).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["mode"], "longform");
+    assert!(value.get("save_wav").is_none());
+    assert!(PathBuf::from(value["audio"].as_str().unwrap()).ends_with("meeting.wav"));
 }
 
 #[test]

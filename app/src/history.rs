@@ -17,6 +17,8 @@ pub struct Transcript {
     /// UTC, such as `2026-12-04T09:15:00Z`.
     pub created_at: String,
     pub body: String,
+    /// `dictation` for voice typing, or `session` for a meeting recording or imported file.
+    pub kind: String,
 }
 
 pub struct History {
@@ -48,18 +50,46 @@ impl History {
         if !has_audio {
             database.execute_batch("ALTER TABLE transcripts ADD COLUMN audio TEXT")?;
         }
+        let has_kind =
+            database.prepare("SELECT 1 FROM pragma_table_info('transcripts') WHERE name = 'kind'")?.exists([])?;
+        if !has_kind {
+            database.execute_batch("ALTER TABLE transcripts ADD COLUMN kind TEXT NOT NULL DEFAULT 'dictation'")?;
+        }
         Ok(database)
     }
 
+    fn insert(&self, body: &str, audio: Option<&str>, kind: &str) -> rusqlite::Result<i64> {
+        let database = self.open()?;
+        database
+            .execute("INSERT INTO transcripts (body, audio, kind) VALUES (?1, ?2, ?3)", params![body, audio, kind])?;
+        Ok(database.last_insert_rowid())
+    }
+
     pub fn add(&self, body: &str, audio: Option<&str>) -> rusqlite::Result<()> {
-        self.open()?.execute("INSERT INTO transcripts (body, audio) VALUES (?1, ?2)", params![body, audio])?;
+        self.insert(body, audio, "dictation")?;
         Ok(())
     }
 
-    pub fn add_recording(&self, body: &str, mut audio: PendingRecording) -> Result<(), Box<dyn std::error::Error>> {
+    fn store(&self, body: &str, mut audio: PendingRecording, kind: &str) -> Result<i64, Box<dyn std::error::Error>> {
         let name = audio.move_to(&self.recordings)?;
-        self.add(body, Some(&name))?;
+        let id = self.insert(body, Some(&name), kind)?;
         audio.keep();
+        Ok(id)
+    }
+
+    pub fn add_recording(&self, body: &str, audio: PendingRecording) -> Result<(), Box<dyn std::error::Error>> {
+        self.store(body, audio, "dictation")?;
+        Ok(())
+    }
+
+    /// Keep a meeting recording with an empty transcript until it is transcribed.
+    pub fn add_session(&self, audio: PendingRecording) -> Result<i64, Box<dyn std::error::Error>> {
+        self.store("", audio, "session")
+    }
+
+    /// Keep an imported long-form file and its transcript. Re-transcription uses session formatting.
+    pub fn add_longform(&self, body: &str, audio: PendingRecording) -> Result<(), Box<dyn std::error::Error>> {
+        self.store(body, audio, "session")?;
         Ok(())
     }
 
@@ -67,7 +97,14 @@ impl History {
         if !self.directory.join(FILE).exists() {
             return Ok(None);
         }
-        self.open()?.query_row("SELECT body FROM transcripts ORDER BY id DESC LIMIT 1", [], |row| row.get(0)).optional()
+        // A saved meeting recording has no transcript yet, so it must not replace the latest dictation.
+        self.open()?
+            .query_row(
+                "SELECT body FROM transcripts WHERE length(trim(body)) > 0 ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     /// Every transcript, newest first.
@@ -76,10 +113,19 @@ impl History {
             return Ok(Vec::new());
         }
         let database = self.open()?;
-        let mut query = database.prepare("SELECT id, created_at, body FROM transcripts ORDER BY id DESC")?;
-        let rows = query
-            .query_map([], |row| Ok(Transcript { id: row.get(0)?, created_at: row.get(1)?, body: row.get(2)? }))?;
+        let mut query = database
+            .prepare("SELECT id, created_at, body, COALESCE(kind, 'dictation') FROM transcripts ORDER BY id DESC")?;
+        let rows = query.query_map([], |row| {
+            Ok(Transcript { id: row.get(0)?, created_at: row.get(1)?, body: row.get(2)?, kind: row.get(3)? })
+        })?;
         rows.collect()
+    }
+
+    /// True when this entry is a meeting recording or an imported long-form file.
+    pub fn is_session(&self, id: i64) -> rusqlite::Result<bool> {
+        let kind: Option<String> =
+            self.open()?.query_row("SELECT kind FROM transcripts WHERE id = ?1", [id], |row| row.get(0)).optional()?;
+        Ok(kind.as_deref() == Some("session"))
     }
 
     /// The stored recording for a transcript, or None when it was never kept or has expired.

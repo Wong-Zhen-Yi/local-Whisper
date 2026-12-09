@@ -73,6 +73,7 @@ def open_request(payload):
 
     Long-form requests may name any supported media in `audio` and a destination WAV in `save_wav`. The
     media is normalized into that WAV first so the app can keep it for history and later analysis.
+    A long-form request without `save_wav` transcribes the WAV named in `audio` (a recording already kept).
     """
     from .transcription import normalize_to_wav
 

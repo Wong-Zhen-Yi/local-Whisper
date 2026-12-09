@@ -11,6 +11,12 @@ def dictionary_entries(source):
 
 
 def format_transcript(text, settings):
+    """Format one transcript. Blank lines between long-form chunks are kept."""
+    blocks = [_format_block(block, settings) for block in re.split(r"\n\s*\n", text.strip())]
+    return "\n\n".join(block for block in blocks if block)
+
+
+def _format_block(text, settings):
     text = " ".join(text.split())
     if settings.spoken_breaks:
         for phrase, breaks in (("new paragraph", "\n\n"), ("new line", "\n")):

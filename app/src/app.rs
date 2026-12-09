@@ -38,13 +38,36 @@ pub enum Event {
     Recorded(Result<Recorded, String>),
     Transcribed(TranscriptionJob, Result<Transcription, engine::Error>),
     Progress(Progress),
-    StoredAudio(i64, Option<PathBuf>),
-    Saved { copied: bool, inserted: bool, typing_error: Option<&'static str>, saved: bool },
-    LongformSaved { saved: bool },
-    Updated(String, rusqlite::Result<bool>),
+    StoredAudio {
+        id: i64,
+        audio: Option<PathBuf>,
+        session: bool,
+    },
+    Saved {
+        copied: bool,
+        inserted: bool,
+        typing_error: Option<&'static str>,
+        saved: bool,
+    },
+    LongformSaved {
+        saved: bool,
+    },
+    /// A meeting recording was moved into history, or discarded while it was being saved.
+    SessionKept {
+        id: Option<i64>,
+        seconds: f64,
+    },
+    Updated {
+        text: String,
+        result: rusqlite::Result<bool>,
+        session: bool,
+    },
     History(Vec<Transcript>),
     Latest(String),
-    HistoryChanged { latest: String, error: Option<&'static str> },
+    HistoryChanged {
+        latest: String,
+        error: Option<&'static str>,
+    },
     Usage,
     Quit,
     Page(String),
@@ -53,6 +76,8 @@ pub enum Event {
 pub enum TranscriptionJob {
     Dictation(PendingRecording),
     Again(i64, PathBuf),
+    /// A stored meeting recording or earlier long-form file. Updates that history row. Does not paste.
+    Session(i64, PathBuf),
     /// Imported media normalized into this WAV, always kept with history for later analysis.
     Longform(PendingRecording),
 }
@@ -61,12 +86,8 @@ impl TranscriptionJob {
     fn path(&self) -> &std::path::Path {
         match self {
             Self::Dictation(audio) | Self::Longform(audio) => audio.path(),
-            Self::Again(_, path) => path,
+            Self::Again(_, path) | Self::Session(_, path) => path,
         }
-    }
-
-    fn longform(&self) -> bool {
-        matches!(self, Self::Longform(_))
     }
 }
 
@@ -84,6 +105,16 @@ enum Mode {
     Hold,
     Toggle,
     Button,
+}
+
+/// Which surface owns the microphone or Whisper. Dictation pastes; the others stay on the Transcribe page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Activity {
+    Dictation,
+    /// Live capture for a meeting, podcast, or earnings call.
+    Session,
+    /// A file chosen on the Transcribe page.
+    Import,
 }
 
 /// Remote-desktop typing in progress, one key per timer step.
@@ -142,8 +173,14 @@ pub struct App {
     closing: bool,
     feedback: (String, bool),
     ticks: u32,
-    /// File chosen on the Transcribe page, waiting for Start.
+    /// File chosen on the Transcribe page. Preferred over `session_id` when both are set.
     longform_source: Option<PathBuf>,
+    /// Meeting recording kept in history, waiting to be transcribed or already transcribed.
+    session_id: Option<i64>,
+    session_seconds: f64,
+    activity: Activity,
+    /// The session WAV is being moved into history, before transcription.
+    saving_session: bool,
 }
 
 impl App {
@@ -192,6 +229,10 @@ impl App {
             feedback: (String::new(), false),
             ticks: 0,
             longform_source: None,
+            session_id: None,
+            session_seconds: 0.0,
+            activity: Activity::Dictation,
+            saving_session: false,
         };
         let settings = app.settings.clone();
         let problems = app.hotkeys.install(&settings.hold, &settings.toggle, settings.ctrl_windows_hold);
@@ -270,6 +311,8 @@ impl App {
         }
         self.timer_stop(TIMER_NOTICE);
         self.overlay.hide();
+        self.activity = Activity::Dictation;
+        self.saving_session = false;
         self.hold_action = action.filter(|action| matches!(action, Action::Hold | Action::HoldCtrlWindows));
         self.mode = match action {
             None => Mode::Button,
@@ -320,7 +363,44 @@ impl App {
         if let Some(capture) = &self.capture {
             capture.stop();
         }
+        if self.activity == Activity::Session {
+            self.saving_session = true;
+            self.set_feedback("Saving the recording…", false, false);
+        }
         self.set_phase(Phase::Processing);
+    }
+
+    /// Record a meeting, podcast, or call. Whisper stays unloaded until Transcribe is clicked.
+    fn start_session(&mut self) {
+        if self.closing || self.phase != Phase::Ready {
+            return;
+        }
+        self.timer_stop(TIMER_NOTICE);
+        self.overlay.hide();
+        self.hold_action = None;
+        self.mode = Mode::Button;
+        self.activity = Activity::Session;
+        self.saving_session = false;
+        self.target = None;
+        self.session_id = None;
+        self.session_seconds = 0.0;
+        self.longform_source = None;
+        self.overlay_point = win::cursor();
+        self.source = self.settings.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.started = Instant::now();
+        self.hotkeys.enable_cancel();
+        self.set_feedback("", false, false);
+        self.unload();
+        self.set_phase(Phase::Recording);
+        self.publish_file();
+        webui::send(&json!({"type": "session-clock", "text": "00:00"}));
+        self.capture = Some(Capture::start(
+            self.source.microphone.clone(),
+            self.recordings.join("pending"),
+            win::recording_stem(),
+            move |result| post_event(Event::Recorded(result)),
+        ));
     }
 
     pub fn cancel(&mut self) {
@@ -328,6 +408,7 @@ impl App {
             return;
         }
         self.cancel.store(true, Ordering::SeqCst);
+        let recording = self.capture.is_some();
         if let Some(capture) = &self.capture {
             capture.stop();
         }
@@ -342,6 +423,10 @@ impl App {
             } else {
                 self.typing_finished(Err(Stop::Input), true);
             }
+        } else if self.activity == Activity::Session && (recording || self.saving_session) {
+            self.set_feedback("Discarding the recording…", false, false);
+        } else if recording {
+            self.set_feedback("Canceling dictation…", false, false);
         } else {
             // The transcription sees the flag and stops Whisper's process.
             self.set_feedback("Canceling transcription…", false, false);
@@ -363,14 +448,28 @@ impl App {
         if self.ticks.is_multiple_of(3) && webui::is_open() && self.phase == Phase::Recording {
             webui::send(&json!({"type": "level", "value": level}));
         }
-        if self.phase != Phase::Ready && self.mode != Mode::Button && self.source.show_indicator {
+        if self.activity == Activity::Session
+            && self.phase == Phase::Recording
+            && webui::is_open()
+            && self.ticks.is_multiple_of(30)
+        {
+            let clock = format_clock(self.started.elapsed().as_secs_f64());
+            webui::send(&json!({"type": "session-clock", "text": clock}));
+        }
+        let indicate = self.source.show_indicator
+            && self.phase != Phase::Ready
+            && (self.mode != Mode::Button || self.activity != Activity::Dictation);
+        if indicate {
             let title = if self.cancel.load(Ordering::SeqCst) {
                 "Canceling…".to_string()
+            } else if self.saving_session {
+                "Saving recording…".to_string()
             } else if self.phase == Phase::Processing {
                 if self.typing.is_some() { "Typing…" } else { "Transcribing…" }.to_string()
+            } else if self.activity == Activity::Session {
+                format!("Recording · {}", format_clock(self.started.elapsed().as_secs_f64()))
             } else {
-                let seconds = self.started.elapsed().as_secs();
-                format!("Listening · {:02}:{:02}", seconds / 60, seconds % 60)
+                format!("Listening · {}", format_clock(self.started.elapsed().as_secs_f64()))
             };
             let mode =
                 if self.phase == Phase::Recording { overlay::Mode::Recording } else { overlay::Mode::Processing };
@@ -380,9 +479,11 @@ impl App {
 
     fn on_recorded(&mut self, result: Result<Recorded, String>) {
         self.capture = None;
+        let session = self.activity == Activity::Session;
         if self.cancel.load(Ordering::SeqCst) {
             drop(result);
-            return self.finish("Dictation canceled.", false, "");
+            let message = if session { "Recording discarded." } else { "Dictation canceled." };
+            return self.finish(message, false, "");
         }
         let recorded = match result {
             Err(error) => {
@@ -392,11 +493,15 @@ impl App {
             Ok(recorded) => recorded,
         };
         if recorded.seconds < 0.28 {
-            return self.finish(
-                "No speech captured. Try holding the shortcut a little longer.",
-                false,
-                "No speech captured",
-            );
+            let message = if session {
+                "No speech captured."
+            } else {
+                "No speech captured. Try holding the shortcut a little longer."
+            };
+            return self.finish(message, false, "No speech captured");
+        }
+        if session {
+            return self.keep_session(recorded);
         }
         if self.phase == Phase::Recording {
             // The microphone stopped by itself (for example, it was unplugged after the last block).
@@ -406,15 +511,68 @@ impl App {
         self.transcribe(TranscriptionJob::Dictation(recorded.audio));
     }
 
+    fn keep_session(&mut self, recorded: Recorded) {
+        let seconds = recorded.seconds;
+        self.saving_session = true;
+        if self.phase != Phase::Processing {
+            self.set_phase(Phase::Processing);
+        }
+        self.set_feedback("Saving the recording…", false, false);
+        self.history_task(move |history| {
+            let id = match history.add_session(recorded.audio) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    whisper_flow::log::error(&format!("Could not save the session recording: {error}"));
+                    None
+                }
+            };
+            post_event(Event::SessionKept { id, seconds });
+        });
+    }
+
+    fn on_session_kept(&mut self, id: Option<i64>, seconds: f64) {
+        if self.cancel.load(Ordering::SeqCst) {
+            if let Some(id) = id {
+                self.history_task(move |history| {
+                    let _ = history.delete(id);
+                });
+            }
+            self.send_history();
+            return self.finish("Recording discarded.", false, "");
+        }
+        let Some(id) = id else {
+            return self.finish("The recording could not be saved.", true, "");
+        };
+        self.session_id = Some(id);
+        self.session_seconds = seconds;
+        self.longform_source = None;
+        self.saving_session = false;
+        self.publish_file();
+        self.send_history();
+        self.finish(
+            &format!("Recorded {}. It is in History. Click Transcribe now or later.", format_clock(seconds)),
+            false,
+            "",
+        );
+    }
+
     fn transcribe(&self, job: TranscriptionJob) {
         let repo = self.repo.clone();
         let (settings, cancel, engine) = (self.source.clone(), self.cancel.clone(), self.engine.clone());
-        let longform = job.longform();
-        let source = self.longform_source.clone();
+        let source = match &job {
+            TranscriptionJob::Longform(_) => self.longform_source.clone(),
+            _ => None,
+        };
         thread::spawn(move || {
-            let result = if longform {
-                let source = source.expect("long-form jobs keep their source path");
-                transcribe_longform(&Setup::discover(&repo), &settings, &source, job.path(), &engine, &cancel)
+            let result = if matches!(job, TranscriptionJob::Longform(_)) {
+                match source {
+                    Some(source) => {
+                        transcribe_longform(&Setup::discover(&repo), &settings, &source, job.path(), &engine, &cancel)
+                    }
+                    None => Err(engine::Error::Failed("Choose a media file first.".into())),
+                }
+            } else if matches!(job, TranscriptionJob::Session(..)) {
+                transcribe_session(&Setup::discover(&repo), &settings, job.path(), &engine, &cancel)
             } else {
                 transcribe(&Setup::discover(&repo), &settings, job.path(), &engine, &cancel)
             };
@@ -424,18 +582,15 @@ impl App {
 
     fn on_transcribed(&mut self, job: TranscriptionJob, result: Result<Transcription, engine::Error>) {
         let again = matches!(job, TranscriptionJob::Again(..));
-        let longform = job.longform();
-        let label = if again {
-            "Re-transcription"
-        } else if longform {
-            "Long-form transcription"
-        } else {
-            "Transcription"
-        };
-        let canceled = if again {
+        let session = matches!(job, TranscriptionJob::Session(..));
+        let longform = matches!(job, TranscriptionJob::Longform(_));
+        let label = if again { "Re-transcription" } else { "Transcription" };
+        let canceled = if session {
+            "Transcription canceled. The recording is still in History."
+        } else if again {
             "Re-transcription canceled."
         } else if longform {
-            "Long-form transcription canceled."
+            "Transcription canceled."
         } else {
             "Dictation canceled."
         };
@@ -447,13 +602,20 @@ impl App {
             Err(engine::Error::Canceled) => return self.finish(canceled, false, ""),
             Err(engine::Error::Failed(reason)) => {
                 whisper_flow::log::error(&format!("{label} failed: {reason}"));
-                let notice = if again || longform { "" } else { "Transcription failed" };
+                let notice = if again || session || longform { "" } else { "Transcription failed" };
                 return self.finish(&format!("{label} failed. {reason}"), true, notice);
             }
         };
         self.backend = transcription.backend;
         match job {
             TranscriptionJob::Again(id, _) => self.save_transcribed_again(id, transcription.text),
+            TranscriptionJob::Session(id, _) => {
+                if transcription.text.is_empty() {
+                    self.finish("No speech detected in the recording.", true, "")
+                } else {
+                    self.save_session_transcript(id, transcription.text);
+                }
+            }
             TranscriptionJob::Longform(audio) => self.finish_longform(transcription.text, audio),
             TranscriptionJob::Dictation(_) if transcription.text.is_empty() => {
                 self.finish("No speech detected. Check the microphone and try again.", false, "No speech detected")
@@ -493,22 +655,28 @@ impl App {
         if self.closing || self.phase != Phase::Ready {
             return;
         }
+        if self.longform_source.is_some() {
+            self.start_import();
+        } else if let Some(id) = self.session_id {
+            self.start_session_transcription(id);
+        } else {
+            self.set_feedback("Record a session or choose a file first.", true, false);
+        }
+    }
+
+    fn start_import(&mut self) {
         let Some(source) = self.longform_source.clone() else {
-            return self.set_feedback("Choose a media file first.", true, false);
+            return;
         };
         if !source.is_file() {
             self.longform_source = None;
-            webui::send(&json!({"type": "longform-file", "name": ""}));
+            self.publish_file();
             return self.set_feedback("The selected file could not be found.", true, false);
         }
-        self.mode = Mode::Button;
-        self.source = self.settings.clone();
-        self.target = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.hotkeys.enable_cancel();
-        self.started = Instant::now();
-        self.set_phase(Phase::Processing);
+        self.activity = Activity::Import;
+        self.begin_processing();
         self.set_feedback("Preparing audio for transcription…", false, false);
+        webui::send(&json!({"type": "longform-result", "text": ""}));
         webui::send(&json!({"type": "longform-progress", "done": 0.0, "total": 0.0, "message": "Preparing audio…"}));
         let pending = self.recordings.join("pending");
         let save = pending.join(format!("{}.wav", win::recording_stem()));
@@ -517,15 +685,37 @@ impl App {
         self.transcribe(TranscriptionJob::Longform(PendingRecording::new(save)));
     }
 
+    fn start_session_transcription(&mut self, id: i64) {
+        self.activity = Activity::Session;
+        self.begin_processing();
+        self.set_feedback("Transcribing the recording…", false, false);
+        webui::send(&json!({"type": "longform-result", "text": ""}));
+        webui::send(&json!({"type": "longform-progress", "done": 0.0, "total": 0.0, "message": "Preparing audio…"}));
+        self.history_task(move |history| {
+            let audio = history.recording(id).ok().flatten();
+            post_event(Event::StoredAudio { id, audio, session: true });
+        });
+    }
+
+    fn begin_processing(&mut self) {
+        self.mode = Mode::Button;
+        self.source = self.settings.clone();
+        self.target = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.hotkeys.enable_cancel();
+        self.started = Instant::now();
+        self.saving_session = false;
+        self.set_phase(Phase::Processing);
+    }
+
     fn finish_longform(&mut self, text: String, audio: PendingRecording) {
         if text.is_empty() {
             return self.finish("No speech detected in the selected file.", true, "");
         }
-        self.set_latest(&text);
         webui::send(&json!({"type": "longform-result", "text": text}));
         // Always keep the normalized WAV with history so the file can be analyzed or transcribed again.
         self.history_task(move |history| {
-            let saved = history.add_recording(&text, audio).is_ok();
+            let saved = history.add_longform(&text, audio).is_ok();
             post_event(Event::LongformSaved { saved });
         });
     }
@@ -548,7 +738,7 @@ impl App {
     }
 
     fn on_progress(&mut self, progress: Progress) {
-        if self.phase != Phase::Processing || !webui::is_open() {
+        if self.phase != Phase::Processing || self.activity == Activity::Dictation || !webui::is_open() {
             return;
         }
         let message = if progress.total_seconds <= 0.0 {
@@ -562,7 +752,6 @@ impl App {
             "total": progress.total_seconds,
             "message": message,
         }));
-        self.send_state(Some(("Transcribing", message.as_str())));
     }
 
     // ---- Delivery -----------------------------------------------------------------------------
@@ -658,6 +847,8 @@ impl App {
 
     fn finish(&mut self, message: &str, error: bool, notice: &str) {
         self.hotkeys.release(Action::Cancel);
+        self.activity = Activity::Dictation;
+        self.saving_session = false;
         self.set_phase(Phase::Ready);
         self.set_feedback(message, error, false);
         if self.closing {
@@ -678,30 +869,65 @@ impl App {
 
     // ---- Transcribe again ---------------------------------------------------------------------
 
-    fn transcribe_again(&mut self, id: i64) {
+    fn transcribe_again(&mut self, id: i64, session: bool) {
         if self.phase != Phase::Ready {
             return;
         }
-        self.mode = Mode::Button;
-        self.source = self.settings.clone();
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.hotkeys.enable_cancel();
-        self.set_phase(Phase::Processing);
-        self.history_task(move |history| post_event(Event::StoredAudio(id, history.recording(id).ok().flatten())));
+        self.activity = if session { Activity::Session } else { Activity::Dictation };
+        if session {
+            // The Transcribe page follows this recording, not a file picked earlier.
+            self.longform_source = None;
+            self.session_id = Some(id);
+        }
+        self.begin_processing();
+        if session {
+            self.publish_file();
+            webui::send(&json!({"type": "longform-result", "text": ""}));
+            webui::send(
+                &json!({"type": "longform-progress", "done": 0.0, "total": 0.0, "message": "Preparing audio…"}),
+            );
+        }
+        self.history_task(move |history| {
+            let session = history.is_session(id).unwrap_or(session);
+            let audio = history.recording(id).ok().flatten();
+            post_event(Event::StoredAudio { id, audio, session });
+        });
     }
 
-    fn on_stored_audio(&mut self, id: i64, audio: Option<PathBuf>) {
+    fn on_stored_audio(&mut self, id: i64, audio: Option<PathBuf>, session: bool) {
+        self.activity = if session { Activity::Session } else { Activity::Dictation };
         if self.cancel.load(Ordering::SeqCst) {
-            return self.finish("Re-transcription canceled.", false, "");
+            let message = if session {
+                "Transcription canceled. The recording is still in History."
+            } else {
+                "Re-transcription canceled."
+            };
+            return self.finish(message, false, "");
         }
         let Some(audio) = audio else {
+            if session {
+                self.session_id = None;
+            }
             return self.finish(
                 &format!("No stored recording for this transcript. Recordings are kept for {RETENTION_DAYS} days."),
                 true,
                 "",
             );
         };
-        self.transcribe(TranscriptionJob::Again(id, audio));
+        if session {
+            self.session_id = Some(id);
+            self.session_seconds = recordings::read(&audio).map(|info| info.seconds()).unwrap_or(self.session_seconds);
+            self.longform_source = None;
+            self.publish_file();
+            self.send_state(None);
+            self.transcribe(TranscriptionJob::Session(id, audio));
+        } else {
+            if self.session_id == Some(id) {
+                self.session_id = None;
+                self.publish_file();
+            }
+            self.transcribe(TranscriptionJob::Again(id, audio));
+        }
     }
 
     fn save_transcribed_again(&mut self, id: i64, text: String) {
@@ -710,11 +936,19 @@ impl App {
         }
         self.history_task(move |history| {
             let updated = history.update(id, &text);
-            post_event(Event::Updated(text, updated));
+            post_event(Event::Updated { text, result: updated, session: false });
         });
     }
 
-    fn on_transcript_updated(&mut self, text: String, result: rusqlite::Result<bool>) {
+    fn save_session_transcript(&mut self, id: i64, text: String) {
+        webui::send(&json!({"type": "longform-result", "text": text}));
+        self.history_task(move |history| {
+            let updated = history.update(id, &text);
+            post_event(Event::Updated { text, result: updated, session: true });
+        });
+    }
+
+    fn on_transcript_updated(&mut self, text: String, result: rusqlite::Result<bool>, session: bool) {
         let updated = match result {
             Ok(updated) => updated,
             Err(_) => {
@@ -722,6 +956,20 @@ impl App {
             }
         };
         self.send_history();
+        if session {
+            let message = if updated {
+                format!(
+                    "Transcribed on {}. The transcript and recording are in History for {RETENTION_DAYS} days.",
+                    self.backend
+                )
+            } else {
+                format!(
+                    "Transcribed on {}. The history entry was deleted meanwhile, so use Copy or Save as text.",
+                    self.backend
+                )
+            };
+            return self.finish(&message, false, "");
+        }
         self.set_latest(&text);
         let message = if updated {
             format!("Transcribed again on {}. The history entry was updated.", self.backend)
@@ -777,18 +1025,57 @@ impl App {
             Mode::Toggle => "Use the same shortcut to finish. Press Esc to cancel.",
             Mode::Button => "Click stop when you’re done speaking.",
         };
-        let (title, details) = match self.phase {
-            Phase::Ready => (
+        let (title, details) = match (self.phase, self.activity) {
+            (Phase::Recording, Activity::Session) => {
+                ("Recording".to_string(), "Stop keeps this recording. Discard throws it away.".to_string())
+            }
+            (Phase::Processing, Activity::Session | Activity::Import) if self.saving_session => (
+                "Saving recording".to_string(),
+                "The audio stays on this PC so you can transcribe it now or later.".to_string(),
+            ),
+            (Phase::Processing, Activity::Session | Activity::Import) => {
+                ("Transcribing".to_string(), "Whisper is turning the recording into text on this PC.".to_string())
+            }
+            (Phase::Ready, _) => (
                 "Ready to dictate".to_string(),
                 "Put your cursor where you want the text, then use a shortcut below.".to_string(),
             ),
-            Phase::Recording => ("Listening".to_string(), stop.to_string()),
-            Phase::Processing => {
+            (Phase::Recording, _) => ("Listening".to_string(), stop.to_string()),
+            (Phase::Processing, _) => {
                 ("Transcribing".to_string(), "Whisper is turning your recording into text on this PC.".to_string())
             }
         };
         let place = if self.backend.is_empty() { "this PC".to_string() } else { format!("this PC ({})", self.backend) };
         (title, details, format!("{} · {place}", self.settings.model_name()))
+    }
+
+    fn activity_name(&self) -> &'static str {
+        match self.activity {
+            Activity::Dictation => "dictation",
+            Activity::Session => "session",
+            Activity::Import => "import",
+        }
+    }
+
+    fn session_label(&self) -> String {
+        if self.session_id.is_some() {
+            format!("Recording · {}", format_clock(self.session_seconds))
+        } else {
+            String::new()
+        }
+    }
+
+    fn publish_file(&self) {
+        if !webui::is_open() {
+            return;
+        }
+        let name = self
+            .longform_source
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        webui::send(&json!({"type": "longform-file", "name": name}));
     }
 
     fn send_state(&self, custom: Option<(&str, &str)>) {
@@ -803,7 +1090,17 @@ impl App {
             Phase::Recording => "recording",
             Phase::Processing => "processing",
         };
-        webui::send(&json!({"type": "state", "phase": phase, "title": title, "details": details, "status": status}));
+        webui::send(&json!({
+            "type": "state",
+            "phase": phase,
+            "activity": self.activity_name(),
+            "saving": self.saving_session,
+            "sessionId": self.session_id,
+            "sessionLabel": self.session_label(),
+            "title": title,
+            "details": details,
+            "status": status,
+        }));
     }
 
     fn set_feedback(&mut self, message: &str, error: bool, settings: bool) {
@@ -881,6 +1178,7 @@ impl App {
             "retention": RETENTION_DAYS,
         }));
         self.send_state(None);
+        self.publish_file();
         self.send_shortcuts();
         webui::send(&json!({"type": "latest", "text": self.latest}));
         webui::send(
@@ -901,10 +1199,15 @@ impl App {
         let id = message.get("id").and_then(Value::as_i64);
         match kind {
             "ready" => self.send_all(),
-            "record" => match self.phase {
-                Phase::Ready => self.start_recording(None),
-                Phase::Recording => self.stop_recording(),
-                Phase::Processing => {}
+            "record" => match (self.phase, self.activity) {
+                (Phase::Ready, _) => self.start_recording(None),
+                (Phase::Recording, Activity::Dictation) => self.stop_recording(),
+                _ => {}
+            },
+            "session-record" => match (self.phase, self.activity) {
+                (Phase::Ready, _) => self.start_session(),
+                (Phase::Recording, Activity::Session) => self.stop_recording(),
+                _ => {}
             },
             "cancel" => self.cancel(),
             "copy" => {
@@ -949,7 +1252,8 @@ impl App {
             }),
             "again" => {
                 if let Some(id) = id {
-                    self.transcribe_again(id);
+                    let session = message.get("session").and_then(Value::as_bool).unwrap_or(false);
+                    self.transcribe_again(id, session);
                 }
             }
             "longform-pick" => {
@@ -1013,7 +1317,7 @@ impl App {
             Event::Recorded(result) => self.on_recorded(result),
             Event::Transcribed(job, result) => self.on_transcribed(job, result),
             Event::Progress(progress) => self.on_progress(progress),
-            Event::StoredAudio(id, audio) => self.on_stored_audio(id, audio),
+            Event::StoredAudio { id, audio, session } => self.on_stored_audio(id, audio, session),
             Event::Saved { copied, inserted, typing_error, saved } => {
                 if saved {
                     self.send_history();
@@ -1023,7 +1327,8 @@ impl App {
                 self.delivery_finished(copied, inserted, typing_error, saved);
             }
             Event::LongformSaved { saved } => self.on_longform_saved(saved),
-            Event::Updated(text, result) => self.on_transcript_updated(text, result),
+            Event::SessionKept { id, seconds } => self.on_session_kept(id, seconds),
+            Event::Updated { text, result, session } => self.on_transcript_updated(text, result, session),
             Event::History(rows) => webui::send(&json!({"type": "history", "rows": rows})),
             Event::Latest(text) => self.set_latest(&text),
             Event::HistoryChanged { latest, error } => {
@@ -1104,6 +1409,32 @@ fn transcribe(
     engine.transcribe(body, &launch, timeout, cancel)
 }
 
+/// Transcribe a WAV that history already keeps, with long-form paragraphs and progress.
+fn transcribe_session(
+    setup: &Setup,
+    settings: &Settings,
+    audio: &std::path::Path,
+    engine: &Mutex<Engine>,
+    cancel: &AtomicBool,
+) -> Result<Transcription, engine::Error> {
+    let python = engine::prepare(setup, &ProcessRunner, cancel)?;
+    let launch = engine::worker_command(&python, &setup.repo, settings);
+    let unreadable = |error: std::io::Error| engine::Error::Failed(format!("The recording could not be read: {error}"));
+    let wav = recordings::read(audio).map_err(unreadable)?;
+    let body = engine::longform_wav_request(settings, audio).map_err(unreadable)?;
+    let seconds = wav.frames / u64::from(wav.sample_rate.max(1));
+    let timeout = Duration::from_secs(600 + 3 * seconds);
+    let mut engine = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(engine::Error::Canceled);
+    }
+    engine.start(&launch)?;
+    post_event(Event::Usage);
+    engine.transcribe_with_progress(body, &launch, timeout, cancel, |progress| {
+        post_event(Event::Progress(progress));
+    })
+}
+
 /// Normalize imported media into `save_wav`, then transcribe it with progress updates.
 fn transcribe_longform(
     setup: &Setup,
@@ -1134,7 +1465,10 @@ fn transcribe_longform(
 
 fn format_clock(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 { format!("{hours}:{minutes:02}:{secs:02}") } else { format!("{minutes:02}:{secs:02}") }
 }
 
 fn paste(target: Target) -> bool {

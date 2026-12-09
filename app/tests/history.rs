@@ -119,6 +119,26 @@ fn python_database_without_audio_column_is_upgraded() {
     .unwrap();
     drop(old);
     history.add("from rust", Some("x.wav")).unwrap();
-    let bodies: Vec<_> = history.transcripts().unwrap().into_iter().map(|row| row.body).collect();
-    assert_eq!(bodies, ["from rust", "from python"]);
+    let rows = history.transcripts().unwrap();
+    assert_eq!(rows.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(), ["from rust", "from python"]);
+    assert_eq!(rows[0].kind, "dictation");
+    assert!(!history.is_session(rows[1].id).unwrap());
+}
+
+#[test]
+fn a_session_recording_is_saved_for_later_and_is_not_the_latest_dictation() {
+    let (dir, history) = store();
+    history.add("dictated", None).unwrap();
+    let pending = history.recordings().join("pending");
+    fs::create_dir_all(&pending).unwrap();
+    let staged = pending.join("meeting.wav");
+    fs::write(&staged, b"RIFF").unwrap();
+    let id = history.add_session(PendingRecording::new(staged)).unwrap();
+    assert!(history.is_session(id).unwrap());
+    assert_eq!(history.latest().unwrap().as_deref(), Some("dictated"));
+    let rows = history.transcripts().unwrap();
+    assert_eq!(rows[0].kind, "session");
+    assert_eq!(rows[0].body, "");
+    assert!(!history.is_session(rows[1].id).unwrap());
+    assert_eq!(history.recording(id).unwrap().unwrap(), dir.path().join("recordings/meeting.wav"));
 }
