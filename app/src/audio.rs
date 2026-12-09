@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, SupportedStreamConfig};
@@ -120,20 +120,23 @@ impl Capture {
         Capture { stop, levels: vec![level] }
     }
 
-    /// Record the chosen microphones and computer outputs together. At least one source is required.
+    /// Record microphones and computer outputs. Auto, on either side, also captures every device
+    /// on that side and keeps the clearest one. A device the user checked is always kept.
     pub fn start_session(
-        microphones: Vec<String>,
-        outputs: Vec<String>,
+        checked_microphones: Vec<String>,
+        checked_outputs: Vec<String>,
+        input_auto: bool,
+        output_auto: bool,
         directory: PathBuf,
         stem: String,
         done: impl FnOnce(Result<Recorded, String>) + Send + 'static,
     ) -> Capture {
+        let plan = session_plan(&checked_microphones, &checked_outputs, input_auto, output_auto);
         let stop = Arc::new(AtomicBool::new(false));
-        let count = (microphones.len() + outputs.len()).max(1);
-        let levels: Vec<_> = (0..count).map(|_| Arc::new(AtomicU32::new(0))).collect();
+        let levels: Vec<_> = (0..plan.len().max(1)).map(|_| Arc::new(AtomicU32::new(0))).collect();
         let (thread_stop, thread_levels) = (stop.clone(), levels.clone());
         thread::spawn(move || {
-            done(record_session(&microphones, &outputs, directory, &stem, &thread_stop, &thread_levels))
+            done(record_session(plan, input_auto, output_auto, directory, &stem, &thread_stop, &thread_levels))
         });
         Capture { stop, levels }
     }
@@ -148,10 +151,17 @@ impl Capture {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     Microphone,
     Output,
+}
+
+struct PlannedSource {
+    kind: SourceKind,
+    name: String,
+    /// The user checked this device, so it stays in the mix even when Auto picks another.
+    required: bool,
 }
 
 fn record(
@@ -170,33 +180,75 @@ fn record(
     Ok(Recorded { audio: PendingRecording::new(path), seconds })
 }
 
+fn session_plan(
+    checked_microphones: &[String],
+    checked_outputs: &[String],
+    input_auto: bool,
+    output_auto: bool,
+) -> Vec<PlannedSource> {
+    let mut plan = Vec::new();
+    let microphones: Vec<String> = inputs().into_iter().map(|(name, _)| name).collect();
+    let outputs: Vec<String> = outputs().into_iter().map(|(name, _)| name).collect();
+    push_side(&mut plan, SourceKind::Microphone, &microphones, checked_microphones, input_auto);
+    push_side(&mut plan, SourceKind::Output, &outputs, checked_outputs, output_auto);
+    plan
+}
+
+fn push_side(plan: &mut Vec<PlannedSource>, kind: SourceKind, available: &[String], checked: &[String], auto: bool) {
+    let names = if auto { available } else { checked };
+    for name in names {
+        let required = checked.iter().any(|chosen| chosen == name);
+        if !plan.iter().any(|source| source.kind == kind && source.name == *name) {
+            plan.push(PlannedSource { kind, name: name.clone(), required });
+        }
+    }
+    for name in checked {
+        if !plan.iter().any(|source| source.kind == kind && source.name == *name) {
+            plan.push(PlannedSource { kind, name: name.clone(), required: true });
+        }
+    }
+}
+
+struct Boot {
+    index: usize,
+    result: Result<(), String>,
+}
+
+struct Finished {
+    index: usize,
+    path: Result<PathBuf, String>,
+}
+
+struct Captured {
+    index: usize,
+    kind: SourceKind,
+    required: bool,
+    path: PathBuf,
+}
+
 fn record_session(
-    microphones: &[String],
-    outputs: &[String],
+    plan: Vec<PlannedSource>,
+    input_auto: bool,
+    output_auto: bool,
     directory: PathBuf,
     stem: &str,
     stop: &Arc<AtomicBool>,
     levels: &[Arc<AtomicU32>],
 ) -> Result<Recorded, String> {
-    if microphones.is_empty() && outputs.is_empty() {
-        return Err("Choose a microphone, computer audio, or both.".into());
+    if plan.is_empty() {
+        return Err("Turn on Auto or choose an input or an output.".into());
     }
-    let mut sources = Vec::new();
-    for name in microphones {
-        sources.push((SourceKind::Microphone, name.clone()));
-    }
-    for name in outputs {
-        sources.push((SourceKind::Output, name.clone()));
-    }
-    let count = sources.len();
-    let (started_sender, started_receiver) = mpsc::channel::<Result<(), String>>();
-    let (done_sender, done_receiver) = mpsc::channel::<Result<(PathBuf, f64), String>>();
-    for (index, ((kind, name), level)) in sources.into_iter().zip(levels.iter().cloned()).enumerate() {
+    let count = plan.len();
+    let (started_sender, started_receiver) = mpsc::channel::<Boot>();
+    let (done_sender, done_receiver) = mpsc::channel::<Finished>();
+    for (index, (source, level)) in plan.iter().zip(levels.iter().cloned()).enumerate() {
         let directory = directory.clone();
         let part = format!("{stem}-src-{index}");
         let stop = stop.clone();
         let started_sender = started_sender.clone();
         let done_sender = done_sender.clone();
+        let kind = source.kind;
+        let name = source.name.clone();
         thread::spawn(move || {
             let outcome = match resolve(kind, &name) {
                 Ok((device, config)) => {
@@ -213,60 +265,138 @@ fn record_session(
                             keep_partial: true,
                         },
                         |result| {
-                            let _ = started_sender.send(result);
+                            let _ = started_sender.send(Boot { index, result });
                         },
                     )
                 }
                 Err(error) => {
-                    let _ = started_sender.send(Err(error.clone()));
+                    let _ = started_sender.send(Boot { index, result: Err(error.clone()) });
                     Err(error)
                 }
             };
-            let _ = done_sender.send(outcome);
+            let _ = done_sender.send(Finished { index, path: outcome.map(|(path, _)| path) });
         });
     }
     drop(started_sender);
     drop(done_sender);
-    let mut start_error = None;
-    for _ in 0..count {
-        match started_receiver.recv_timeout(Duration::from_secs(8)) {
-            Ok(Err(error)) => {
-                if start_error.is_none() {
-                    start_error = Some(error);
+    let mut boots = vec![None; count];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while boots.iter().any(Option::is_none) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match started_receiver.recv_timeout(remaining) {
+            Ok(Boot { index, result }) => {
+                if index < boots.len() {
+                    boots[index] = Some(result);
                 }
-                stop.store(true, Ordering::SeqCst);
             }
-            Ok(Ok(())) => {}
-            Err(_) => {
-                if start_error.is_none() {
-                    start_error = Some("A recording source did not start.".into());
-                }
-                stop.store(true, Ordering::SeqCst);
-            }
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    let mut wavs = Vec::new();
-    for _ in 0..count {
-        if let Ok(Ok((path, _))) = done_receiver.recv() {
-            wavs.push(path);
+    for (index, boot) in boots.iter().enumerate() {
+        if plan[index].required {
+            continue;
+        }
+        if let Some(Err(error)) = boot {
+            whisper_flow::log::warn(&format!(
+                "{} was skipped: {error}",
+                source_label(plan[index].kind, &plan[index].name)
+            ));
         }
     }
-    if let Some(error) = start_error {
-        for path in wavs {
-            drop(PendingRecording::new(path));
+    let required_error = plan.iter().enumerate().find_map(|(index, source)| {
+        if !source.required {
+            return None;
+        }
+        match boots.get(index).and_then(Option::as_ref) {
+            Some(Ok(())) => None,
+            Some(Err(error)) => Some(error.clone()),
+            None => Some(format!("{} did not start.", source_label(source.kind, &source.name))),
+        }
+    });
+    if required_error.is_some() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    let mut captured = Vec::new();
+    for _ in 0..count {
+        if let Ok(Finished { index, path: Ok(path) }) = done_receiver.recv()
+            && let Some(source) = plan.get(index)
+        {
+            captured.push(Captured { index, kind: source.kind, required: source.required, path });
+        }
+    }
+    if let Some(error) = required_error {
+        for item in captured {
+            drop(PendingRecording::new(item.path));
         }
         return Err(error);
     }
-    if wavs.is_empty() {
-        return Err("The recording sources produced no audio.".into());
+    if let Some((_, source)) = plan
+        .iter()
+        .enumerate()
+        .find(|(index, source)| source.required && !captured.iter().any(|item| item.index == *index))
+    {
+        for item in captured {
+            drop(PendingRecording::new(item.path));
+        }
+        return Err(format!("{} produced no audio.", source_label(source.kind, &source.name)));
     }
+    let wavs = match sources_to_keep(&captured, input_auto, output_auto) {
+        Ok(wavs) => wavs,
+        Err(error) => {
+            for item in captured {
+                drop(PendingRecording::new(item.path));
+            }
+            return Err(error);
+        }
+    };
     let mixed = whisper_flow::recordings::mix_mono(&wavs, &directory, stem)
         .map_err(|error| format!("The recording could not be saved: {error}"))?;
-    for path in wavs {
-        drop(PendingRecording::new(path));
+    for item in captured {
+        drop(PendingRecording::new(item.path));
     }
     let seconds = whisper_flow::recordings::read(&mixed).map(|info| info.seconds()).unwrap_or(0.0);
     Ok(Recorded { audio: PendingRecording::new(mixed), seconds })
+}
+
+/// Auto keeps the clearest recording on that side. Every device the user checked is kept too.
+fn sources_to_keep(captured: &[Captured], input_auto: bool, output_auto: bool) -> Result<Vec<PathBuf>, String> {
+    let mut keep = Vec::new();
+    keep.extend(side_to_keep(captured, SourceKind::Microphone, input_auto)?);
+    keep.extend(side_to_keep(captured, SourceKind::Output, output_auto)?);
+    if keep.is_empty() {
+        return Err("The recording sources produced no audio.".into());
+    }
+    Ok(keep)
+}
+
+fn side_to_keep(captured: &[Captured], kind: SourceKind, auto: bool) -> Result<Vec<PathBuf>, String> {
+    let group: Vec<&Captured> = captured.iter().filter(|item| item.kind == kind).collect();
+    if group.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut chosen = Vec::new();
+    if auto {
+        let paths: Vec<PathBuf> = group.iter().map(|item| item.path.clone()).collect();
+        let index = whisper_flow::recordings::clearest(&paths)
+            .map_err(|error| format!("The clearest source could not be chosen: {error}"))?;
+        if let Some(path) = paths.get(index) {
+            chosen.push(path.clone());
+        }
+        for item in &group {
+            if item.required && chosen.iter().all(|path| path != &item.path) {
+                chosen.push(item.path.clone());
+            }
+        }
+    } else {
+        for item in &group {
+            chosen.push(item.path.clone());
+        }
+    }
+    Ok(chosen)
 }
 
 fn source_label(kind: SourceKind, name: &str) -> String {

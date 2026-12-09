@@ -262,6 +262,82 @@ pub fn mix_mono(sources: &[PathBuf], directory: &Path, stem: &str) -> io::Result
     writer.finish()
 }
 
+/// How distinct the speech is from the background. Silence and a flat hiss score near zero.
+/// A voice that rises out of a quiet floor scores higher. Clipping lowers the score.
+pub fn clarity(path: &Path) -> io::Result<f64> {
+    let OpenWav { mut file, info } = open_wav(path)?;
+    if info.frames == 0 || info.sample_rate == 0 {
+        return Ok(0.0);
+    }
+    let frame_len = (usize::try_from(info.sample_rate / 50).unwrap_or(1)).max(1);
+    let frames = info.frames / frame_len as u64;
+    let step = (frames / 4_000).max(1);
+    let mut rms = Vec::new();
+    let mut clipped = 0u64;
+    let mut samples = 0u64;
+    let mut left = info.frames;
+    let mut index = 0u64;
+    while left > 0 {
+        let count = (frame_len as u64).min(left) as usize;
+        let mut bytes = vec![0u8; count * 2];
+        if file.read_exact(&mut bytes).is_err() {
+            break;
+        }
+        if index.is_multiple_of(step) {
+            let (pairs, _) = bytes.as_chunks::<2>();
+            let mut energy = 0.0f64;
+            for pair in pairs {
+                let sample = i16::from_le_bytes(*pair);
+                if sample.unsigned_abs() >= 30_000 {
+                    clipped += 1;
+                }
+                let value = f64::from(sample);
+                energy += value * value;
+                samples += 1;
+            }
+            if !pairs.is_empty() {
+                rms.push((energy / pairs.len() as f64).sqrt());
+            }
+        }
+        left -= count as u64;
+        index += 1;
+    }
+    Ok(clarity_score(&rms, clipped, samples))
+}
+
+fn clarity_score(rms: &[f64], clipped: u64, samples: u64) -> f64 {
+    if rms.is_empty() || samples == 0 {
+        return 0.0;
+    }
+    let mut sorted = rms.to_vec();
+    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let noise = sorted[((sorted.len() - 1) as f64 * 0.20).round() as usize];
+    let speech = sorted[((sorted.len() - 1) as f64 * 0.80).round() as usize];
+    let clip = (clipped as f64 / samples as f64).clamp(0.0, 1.0);
+    if speech < 80.0 {
+        return speech / 80.0 * 0.01;
+    }
+    let contrast = ((speech - noise) / speech).clamp(0.0, 1.0);
+    contrast * (1.0 - clip)
+}
+
+/// Index of the clearest recording. Equal scores keep the earlier one.
+pub fn clearest(paths: &[PathBuf]) -> io::Result<usize> {
+    let mut best = 0;
+    let mut best_score = f64::MIN;
+    for (index, path) in paths.iter().enumerate() {
+        let score = clarity(path)?;
+        if score > best_score {
+            best = index;
+            best_score = score;
+        }
+    }
+    if paths.is_empty() {
+        return Err(io::Error::other("Nothing was recorded."));
+    }
+    Ok(best)
+}
+
 /// One mono WAV, read forward while a mix asks for increasing timestamps.
 struct MonoStream {
     file: BufReader<File>,

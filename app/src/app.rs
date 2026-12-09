@@ -372,7 +372,7 @@ impl App {
 
     /// Record a meeting, podcast, or call from the chosen microphones and computer outputs.
     /// Whisper stays unloaded until Transcribe is clicked.
-    fn start_session(&mut self, microphones: Vec<String>, outputs: Vec<String>) {
+    fn start_session(&mut self, microphones: Vec<String>, outputs: Vec<String>, input_auto: bool, output_auto: bool) {
         if self.closing || self.phase != Phase::Ready {
             return;
         }
@@ -399,6 +399,8 @@ impl App {
         self.capture = Some(Capture::start_session(
             microphones,
             outputs,
+            input_auto,
+            output_auto,
             self.recordings.join("pending"),
             win::recording_stem(),
             move |result| post_event(Event::Recorded(result)),
@@ -1214,9 +1216,12 @@ impl App {
                 _ => {}
             },
             "session-record" => match (self.phase, self.activity) {
-                (Phase::Ready, _) => {
-                    self.start_session(string_list(&message, "microphones"), string_list(&message, "outputs"))
-                }
+                (Phase::Ready, _) => self.start_session(
+                    string_list(&message, "microphones"),
+                    string_list(&message, "outputs"),
+                    message.get("inputAuto").and_then(Value::as_bool).unwrap_or(false),
+                    message.get("outputAuto").and_then(Value::as_bool).unwrap_or(false),
+                ),
                 (Phase::Recording, Activity::Session) => self.stop_recording(),
                 _ => {}
             },

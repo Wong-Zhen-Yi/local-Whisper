@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::time::{Duration, SystemTime};
 
-use whisper_flow::recordings::{RETENTION, WavWriter, mix_mono, purge, read};
+use whisper_flow::recordings::{RETENTION, WavWriter, clarity, clearest, mix_mono, purge, read};
 
 #[test]
 fn finished_recording_is_a_canonical_16_bit_mono_wav() {
@@ -101,6 +101,26 @@ fn mixed_sources_are_averaged_onto_the_higher_sample_rate() {
     let bytes = fs::read(&mixed).unwrap();
     let sample = i16::from_le_bytes([bytes[bytes.len() - 4], bytes[bytes.len() - 3]]);
     assert_eq!(sample, 16_000);
+}
+
+#[test]
+fn auto_prefers_a_voice_over_hiss_or_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let silence = write_pattern(dir.path(), "silence", &vec![0; 16_000]);
+    let hiss = write_pattern(dir.path(), "hiss", &vec![1_500; 16_000]);
+    let mut voice = vec![0i16; 8_000];
+    voice.extend(std::iter::repeat_n(10_000, 8_000));
+    let voice = write_pattern(dir.path(), "voice", &voice);
+    assert!(clarity(&voice).unwrap() > clarity(&hiss).unwrap());
+    assert!(clarity(&hiss).unwrap() >= clarity(&silence).unwrap());
+    assert_eq!(clearest(&[silence, hiss.clone(), voice.clone()]).unwrap(), 2);
+    assert_eq!(clearest(&[voice, hiss]).unwrap(), 0);
+}
+
+fn write_pattern(directory: &std::path::Path, stem: &str, samples: &[i16]) -> std::path::PathBuf {
+    let mut writer = WavWriter::create(directory, stem, 16_000).unwrap();
+    writer.write(samples).unwrap();
+    writer.finish().unwrap()
 }
 
 fn write_constant(path: &std::path::Path, rate: u32, frames: usize, sample: i16) {

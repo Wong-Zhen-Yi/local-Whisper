@@ -54,7 +54,9 @@ h2 { font-size: 17px; font-weight: 650; margin: 0; }
 .studio { background: var(--studio); border-radius: 18px; padding: 18px; text-align: center; gap: 6px; }
 .sources { border: 0; margin: 4px 0 0; padding: 0; text-align: left; }
 .sources legend { font-weight: 650; margin-bottom: 4px; }
-#source-list { display: flex; flex-direction: column; gap: 6px; }
+.source-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.source-group { display: flex; flex-direction: column; gap: 6px; }
+.source-group h3 { margin: 0; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .studio h2 { font-size: 24px; }
 
 .wave { display: flex; justify-content: center; align-items: center; gap: 4px; height: 80px; }
@@ -108,7 +110,7 @@ dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop { background: rgb(0 0 0 / .45); overflow: hidden; overscroll-behavior: contain; }
 dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 
-@media (max-width: 760px) { body { grid-template-columns: 1fr; } nav { flex-direction: row; flex-wrap: wrap; padding: 10px; } .brand, nav .foot { display: none; } .cards, .history { grid-template-columns: 1fr; } }
+@media (max-width: 760px) { body { grid-template-columns: 1fr; } nav { flex-direction: row; flex-wrap: wrap; padding: 10px; } .brand, nav .foot { display: none; } .cards, .history, .source-groups { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -158,8 +160,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
       <p class="muted" id="longform-details">WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM can be transcribed after the fact.</p>
       <fieldset class="sources" id="capture-sources">
         <legend>Record from</legend>
-        <p class="muted">Computer audio is what this PC is playing. Choose any microphones as well. They are mixed into one recording.</p>
-        <div id="source-list"></div>
+        <div class="source-groups" id="source-groups"></div>
       </fieldset>
       <div class="row center wrap">
         <button type="button" class="action primary" id="session-record">Record</button>
@@ -274,7 +275,7 @@ const state = {
   phase: "ready", activity: "dictation", latest: "", rows: [], selected: null, levels: [],
   longformFile: "", longformText: "", sessionId: null, sessionLabel: "", sessionClock: "00:00",
   saving: false, progressTitle: false, retention: 30,
-  inputDevices: [], outputDevices: [], selectedMics: [], selectedOutputs: [],
+  inputDevices: [], outputDevices: [], selectedMics: [], selectedOutputs: [], inputAuto: true, outputAuto: true,
 };
 
 // Pages
@@ -333,7 +334,7 @@ function renderLongform() {
   const dictationBusy = state.phase !== "ready" && state.activity === "dictation";
   const transcribing = state.phase === "processing" && !state.saving && !dictationBusy;
   const hasTarget = Boolean(state.longformFile || state.sessionId);
-  const sourcesChosen = state.selectedMics.length + state.selectedOutputs.length > 0;
+  const sourcesChosen = state.inputAuto || state.outputAuto || state.selectedMics.length + state.selectedOutputs.length > 0;
   $("session-record").disabled = sessionRecording ? false : state.phase !== "ready" || !sourcesChosen;
   $("session-record").textContent = sessionRecording ? "Stop recording" : "Record";
   $("session-record").classList.toggle("primary", sessionRecording || (state.phase === "ready" && !hasTarget));
@@ -377,43 +378,70 @@ function renderLongform() {
     $("longform-status").textContent = "Recording ready";
   } else {
     $("longform-title").textContent = "Record or choose a file";
-    $("longform-details").textContent = "Choose computer audio, any microphones, or both. Or transcribe a file you already have.";
+    $("longform-details").textContent = "Auto keeps the clearest input and the clearest output. A device you check is always recorded.";
     $("longform-status").textContent = "Ready";
   }
 }
 function renderSources() {
-  const list = $("source-list");
-  list.replaceChildren();
-  const add = (kind, name, text, selected) => {
+  const groups = $("source-groups");
+  groups.replaceChildren();
+  groups.append(sourceGroup("Input", "input", state.inputDevices, state.selectedMics, state.inputAuto, "Auto uses the clearest microphone. One you check is always recorded."));
+  groups.append(sourceGroup("Output", "output", state.outputDevices, state.selectedOutputs, state.outputAuto, "Auto uses the clearest playback device. One you check is always recorded."));
+}
+function sourceGroup(title, kind, devices, selected, auto, help) {
+  const group = document.createElement("div");
+  group.className = "source-group";
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  group.append(heading);
+  const autoRow = document.createElement("label");
+  autoRow.className = "check";
+  const autoInput = document.createElement("input");
+  autoInput.type = "checkbox";
+  autoInput.checked = auto;
+  autoInput.disabled = state.phase !== "ready";
+  autoInput.addEventListener("change", () => {
+    if (kind === "input") state.inputAuto = autoInput.checked;
+    else state.outputAuto = autoInput.checked;
+    renderLongform();
+  });
+  autoRow.append(autoInput, document.createTextNode("Auto"));
+  group.append(autoRow);
+  const note = document.createElement("p");
+  note.className = "muted";
+  note.textContent = help;
+  group.append(note);
+  if (devices.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = kind === "input" ? "No microphone found." : "No playback device found.";
+    group.append(empty);
+  }
+  for (const name of devices) {
     const row = document.createElement("label");
     row.className = "check";
     const input = document.createElement("input");
     input.type = "checkbox";
-    input.checked = selected;
+    input.checked = selected.includes(name);
     input.disabled = state.phase !== "ready";
     input.addEventListener("change", () => {
-      const bucket = kind === "mic" ? state.selectedMics : state.selectedOutputs;
+      const bucket = kind === "input" ? state.selectedMics : state.selectedOutputs;
       const index = bucket.indexOf(name);
       if (input.checked && index < 0) bucket.push(name);
       if (!input.checked && index >= 0) bucket.splice(index, 1);
       renderLongform();
     });
-    row.append(input, document.createTextNode(text));
-    list.append(row);
-  };
-  for (const name of state.outputDevices) add("output", name, `Computer audio · ${name}`, state.selectedOutputs.includes(name));
-  for (const name of state.inputDevices) add("mic", name, name, state.selectedMics.includes(name));
-  if (state.outputDevices.length === 0 && state.inputDevices.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "No microphone or playback device was found.";
-    list.append(empty);
+    row.append(input, document.createTextNode(name));
+    group.append(row);
   }
+  return group;
 }
 $("session-record").addEventListener("click", () => send({
   type: "session-record",
   microphones: state.selectedMics,
   outputs: state.selectedOutputs,
+  inputAuto: state.inputAuto,
+  outputAuto: state.outputAuto,
 }));
 $("longform-pick").addEventListener("click", () => send({ type: "longform-pick" }));
 $("longform-start").addEventListener("click", () => send({ type: "longform-start" }));
@@ -515,8 +543,10 @@ window.receive = (message) => {
       const sources = message.sources || {};
       state.inputDevices = sources.microphones || [];
       state.outputDevices = sources.outputs || [];
-      state.selectedMics = sources.microphone ? [sources.microphone] : [];
-      state.selectedOutputs = sources.output ? [sources.output] : [];
+      state.inputAuto = true;
+      state.outputAuto = true;
+      state.selectedMics = [];
+      state.selectedOutputs = [];
       renderSources();
       $("again").title = `Transcribe a saved recording. Recordings are kept for ${message.retention} days.`;
       $("longform-retention").textContent = `Meeting recordings and imported files keep their audio for ${message.retention} days, so you can transcribe them later.`;
@@ -556,7 +586,7 @@ window.receive = (message) => {
       }
       $("apply").disabled = message.phase !== "ready";
       selectEntry(state.selected);
-      for (const input of document.querySelectorAll("#source-list input")) input.disabled = message.phase !== "ready";
+      for (const input of document.querySelectorAll("#source-groups input")) input.disabled = message.phase !== "ready";
       renderLongform();
       break;
     }
