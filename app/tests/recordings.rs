@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::time::{Duration, SystemTime};
 
-use whisper_flow::recordings::{RETENTION, WavWriter, purge, read};
+use whisper_flow::recordings::{RETENTION, WavWriter, mix_mono, purge, read};
 
 #[test]
 fn finished_recording_is_a_canonical_16_bit_mono_wav() {
@@ -85,4 +85,27 @@ fn purge_removes_recordings_older_than_30_days_and_leftover_temp_files() {
 fn purge_of_a_missing_folder_does_nothing() {
     let dir = tempfile::tempdir().unwrap();
     purge(&dir.path().join("absent"), SystemTime::now());
+}
+
+#[test]
+fn mixed_sources_are_averaged_onto_the_higher_sample_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("mic.wav");
+    let fast = dir.path().join("computer.wav");
+    write_constant(&slow, 8_000, 2_000, 8_000);
+    write_constant(&fast, 16_000, 4_000, 24_000);
+    let mixed = mix_mono(&[slow, fast], dir.path(), "meeting").unwrap();
+    let info = read(&mixed).unwrap();
+    assert_eq!(info.sample_rate, 16_000);
+    assert_eq!(info.frames, 4_000);
+    let bytes = fs::read(&mixed).unwrap();
+    let sample = i16::from_le_bytes([bytes[bytes.len() - 4], bytes[bytes.len() - 3]]);
+    assert_eq!(sample, 16_000);
+}
+
+fn write_constant(path: &std::path::Path, rate: u32, frames: usize, sample: i16) {
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    let mut writer = WavWriter::create(path.parent().unwrap(), stem, rate).unwrap();
+    writer.write(&vec![sample; frames]).unwrap();
+    writer.finish().unwrap();
 }

@@ -370,8 +370,9 @@ impl App {
         self.set_phase(Phase::Processing);
     }
 
-    /// Record a meeting, podcast, or call. Whisper stays unloaded until Transcribe is clicked.
-    fn start_session(&mut self) {
+    /// Record a meeting, podcast, or call from the chosen microphones and computer outputs.
+    /// Whisper stays unloaded until Transcribe is clicked.
+    fn start_session(&mut self, microphones: Vec<String>, outputs: Vec<String>) {
         if self.closing || self.phase != Phase::Ready {
             return;
         }
@@ -395,8 +396,9 @@ impl App {
         self.set_phase(Phase::Recording);
         self.publish_file();
         webui::send(&json!({"type": "session-clock", "text": "00:00"}));
-        self.capture = Some(Capture::start(
-            self.source.microphone.clone(),
+        self.capture = Some(Capture::start_session(
+            microphones,
+            outputs,
             self.recordings.join("pending"),
             win::recording_stem(),
             move |result| post_event(Event::Recorded(result)),
@@ -1168,10 +1170,17 @@ impl App {
         if !self.settings.microphone.is_empty() && !microphones.contains(&self.settings.microphone) {
             microphones.push(self.settings.microphone.clone());
         }
+        let catalog = audio::capture_catalog(&self.settings.microphone);
         webui::send(&json!({
             "type": "init",
             "settings": self.settings,
             "microphones": microphones,
+            "sources": {
+                "microphones": catalog.microphones,
+                "outputs": catalog.outputs,
+                "microphone": catalog.microphone,
+                "output": catalog.output,
+            },
             "models": MODELS.iter().map(|(key, name)| json!([key, name])).collect::<Vec<_>>(),
             "chords": chords,
             "mouse4": MOUSE4,
@@ -1205,7 +1214,9 @@ impl App {
                 _ => {}
             },
             "session-record" => match (self.phase, self.activity) {
-                (Phase::Ready, _) => self.start_session(),
+                (Phase::Ready, _) => {
+                    self.start_session(string_list(&message, "microphones"), string_list(&message, "outputs"))
+                }
                 (Phase::Recording, Activity::Session) => self.stop_recording(),
                 _ => {}
             },
@@ -1461,6 +1472,14 @@ fn transcribe_longform(
     engine.transcribe_with_progress(body, &launch, timeout, cancel, |progress| {
         post_event(Event::Progress(progress));
     })
+}
+
+fn string_list(message: &Value, key: &str) -> Vec<String> {
+    message
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 fn format_clock(seconds: f64) -> String {

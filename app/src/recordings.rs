@@ -1,8 +1,9 @@
 //! Stored voice recordings: 16-bit mono WAV files in the `recordings` folder, kept for 30 days so a
 //! dictation can be transcribed again.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -180,15 +181,25 @@ impl WavInfo {
 
 /// Check that `path` is a 16-bit mono PCM WAV and describe it.
 pub fn read(path: &Path) -> io::Result<WavInfo> {
+    Ok(open_wav(path)?.info)
+}
+
+struct OpenWav {
+    file: BufReader<File>,
+    info: WavInfo,
+}
+
+/// Open a 16-bit mono WAV with the reader positioned at the first sample.
+fn open_wav(path: &Path) -> io::Result<OpenWav> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_string());
-    let mut file = File::open(path)?;
+    let mut file = BufReader::new(File::open(path)?);
     let mut riff = [0u8; 12];
     file.read_exact(&mut riff).map_err(|_| invalid("The recording is not a WAV file."))?;
     if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
         return Err(invalid("The recording is not a WAV file."));
     }
     let mut sample_rate = None;
-    loop {
+    let frames = loop {
         let mut chunk = [0u8; 8];
         if file.read_exact(&mut chunk).is_err() {
             return Err(invalid("The recording is incomplete."));
@@ -207,14 +218,114 @@ pub fn read(path: &Path) -> io::Result<WavInfo> {
                 sample_rate = Some(u32::from_le_bytes(format[4..8].try_into().unwrap()));
                 file.seek(SeekFrom::Current(i64::from(size) - 16 + i64::from(size & 1)))?;
             }
-            b"data" => {
-                let sample_rate = sample_rate.ok_or_else(|| invalid("The recording is incomplete."))?;
-                return Ok(WavInfo { sample_rate, frames: u64::from(size) / 2 });
-            }
+            b"data" => break u64::from(size) / 2,
             _ => {
                 file.seek(SeekFrom::Current(i64::from(size) + i64::from(size & 1)))?;
             }
         }
+    };
+    let sample_rate = sample_rate.ok_or_else(|| invalid("The recording is incomplete."))?;
+    Ok(OpenWav { file, info: WavInfo { sample_rate, frames } })
+}
+
+/// Average mono recordings into one WAV at the highest sample rate among them.
+///
+/// Sources are aligned at the start. A source that ends early is silence after that. The result is
+/// what a meeting capture keeps: computer audio and any number of microphones in a single file.
+pub fn mix_mono(sources: &[PathBuf], directory: &Path, stem: &str) -> io::Result<PathBuf> {
+    if sources.is_empty() {
+        return Err(io::Error::other("Nothing was recorded."));
+    }
+    let mut streams = sources.iter().map(|path| MonoStream::open(path)).collect::<io::Result<Vec<_>>>()?;
+    let rate = streams.iter().map(|stream| stream.rate).max().unwrap_or(48_000).max(1);
+    let seconds =
+        streams.iter().map(|stream| stream.total as f64 / f64::from(stream.rate.max(1))).fold(0.0_f64, f64::max);
+    let total = (seconds * f64::from(rate)).round() as u64;
+    let mut writer = WavWriter::create(directory, stem, rate)?;
+    let mut produced = 0u64;
+    let mut chunk = vec![0i16; 16_384];
+    let count = streams.len() as i32;
+    while produced < total {
+        let length = ((total - produced) as usize).min(chunk.len());
+        for (offset, sample) in chunk[..length].iter_mut().enumerate() {
+            let time = (produced + offset as u64) as f64 / f64::from(rate);
+            let sum = streams.iter_mut().map(|stream| i32::from(stream.at(time))).sum::<i32>();
+            *sample = (sum / count) as i16;
+        }
+        writer.write(&chunk[..length])?;
+        produced += length as u64;
+        let time = produced as f64 / f64::from(rate);
+        for stream in &mut streams {
+            stream.drop_before(time);
+        }
+    }
+    writer.finish()
+}
+
+/// One mono WAV, read forward while a mix asks for increasing timestamps.
+struct MonoStream {
+    file: BufReader<File>,
+    rate: u32,
+    total: u64,
+    left: u64,
+    samples: VecDeque<i16>,
+    origin: u64,
+}
+
+impl MonoStream {
+    fn open(path: &Path) -> io::Result<MonoStream> {
+        let OpenWav { file, info } = open_wav(path)?;
+        Ok(MonoStream {
+            file,
+            rate: info.sample_rate.max(1),
+            total: info.frames,
+            left: info.frames,
+            samples: VecDeque::new(),
+            origin: 0,
+        })
+    }
+
+    fn at(&mut self, time: f64) -> i16 {
+        let position = (time.max(0.0) * f64::from(self.rate)).min(self.total as f64);
+        let index = position.floor() as u64;
+        let fraction = (position - index as f64) as f32;
+        let left = f32::from(self.frame(index));
+        let right = f32::from(self.frame(index.saturating_add(1).min(self.total)));
+        (left * (1.0 - fraction) + right * fraction).round() as i16
+    }
+
+    fn frame(&mut self, index: u64) -> i16 {
+        if index >= self.total {
+            return 0;
+        }
+        self.fill_through(index);
+        self.samples.get((index - self.origin) as usize).copied().unwrap_or(0)
+    }
+
+    fn fill_through(&mut self, index: u64) {
+        while self.origin + self.samples.len() as u64 <= index && self.left > 0 {
+            let count = (4_096u64).min(self.left) as usize;
+            let mut bytes = vec![0u8; count * 2];
+            if self.file.read_exact(&mut bytes).is_err() {
+                self.left = 0;
+                return;
+            }
+            let (pairs, _) = bytes.as_chunks::<2>();
+            for pair in pairs {
+                self.samples.push_back(i16::from_le_bytes(*pair));
+            }
+            self.left -= count as u64;
+        }
+    }
+
+    fn drop_before(&mut self, time: f64) {
+        let keep = (time.max(0.0) * f64::from(self.rate)).floor() as u64;
+        if keep <= self.origin {
+            return;
+        }
+        let drop_count = ((keep - self.origin) as usize).min(self.samples.len());
+        self.samples.drain(..drop_count);
+        self.origin += drop_count as u64;
     }
 }
 

@@ -8,7 +8,7 @@
 - Binary: `main.rs` owns the hidden main window, the tray, single-instance handling and `--quit`/`--tray`. `app.rs` is the dictation controller, including long-form session recording and file transcription. Native integration lives in `hotkeys.rs`, `audio.rs` (WASAPI via cpal), `overlay.rs` (the GDI indicator), `win.rs` and `webui.rs`.
 - `app/ui/index.html` is the Dictation, Transcribe, History, Dictionary and Settings window. It is embedded in the exe and shown in a WebView2 window that is created on open and destroyed on close. Meeting recordings and long-form imports keep a WAV with the History entry for post analysis and **Transcribe**.
 
-`local_dictation/` is the Python side of Whisper: `worker.py` (the `--stdio` engine and `--once`), `transcription.py` and `formatting.py`. `pyproject.toml` and `uv.lock` pin it to `faster-whisper`, and `.python-version` selects Python 3.11. `Start Local Dictation.cmd` builds the exe if it is missing, starts it and syncs the Python environment. `build_exe.cmd` builds the release exe into the repository root.
+`local_dictation/` is the Python side of Whisper: `worker.py` (the `--stdio` engine and `--once`), `transcription.py` and `formatting.py`. `pyproject.toml` and `uv.lock` pin it to `faster-whisper`, and `.python-version` selects Python 3.11. `flow` opens the app from a terminal and returns the prompt. `Start Local Dictation.cmd` builds the exe if it is missing, starts it and syncs the Python environment. `build_exe.cmd` builds the release exe into the repository root.
 
 ## Build, Test, and Development Commands
 
