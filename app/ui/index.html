@@ -59,6 +59,8 @@ section {
 }
 header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 h1 { font-size: clamp(1.5rem, 1.2rem + 1.2cqi, 1.9rem); font-weight: 650; margin: 0; flex: 1; min-width: 8rem; }
+h1[tabindex="-1"] { outline: none; }
+h1[tabindex="-1"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 h2 { font-size: 17px; font-weight: 650; margin: 0; }
 .muted { color: var(--muted); margin: 0; overflow-wrap: anywhere; }
 .pill { border: 1px solid var(--line); background: var(--studio); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; }
@@ -66,7 +68,7 @@ h2 { font-size: 17px; font-weight: 650; margin: 0; }
 .studio { background: var(--studio); border-radius: 18px; padding: 18px; text-align: center; gap: 6px; }
 .sources { border: 0; margin: 4px 0 0; padding: 0; text-align: start; }
 .sources legend { font-weight: 650; margin-bottom: 4px; }
-.source-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.source-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-height: min(40vh, 14rem); overflow: auto; padding-inline-end: 2px; }
 .source-group { display: flex; flex-direction: column; gap: 6px; }
 .source-group h3 { margin: 0; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .studio h2 { font-size: clamp(1.2rem, 1rem + 1cqi, 1.5rem); }
@@ -96,20 +98,21 @@ button.primary { background: var(--brand); color: var(--brand-text); border-colo
 button:disabled { opacity: .5; cursor: default; }
 
 .transcript { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 60px; margin: 0; user-select: text; }
-.transcript:empty::before { content: attr(data-empty); color: var(--muted); }
+.transcript > .placeholder { color: var(--muted); }
 .feedback { min-height: 20px; margin: 0; }
 .feedback.error { color: var(--error); }
 
-.history { display: grid; grid-template-columns: minmax(12rem, 2fr) minmax(0, 3fr); gap: 12px; min-height: 0; flex: 1; align-items: stretch; }
+.history { display: grid; grid-template-columns: minmax(12rem, 2fr) minmax(0, 3fr); grid-template-rows: minmax(12rem, 1fr) auto; gap: 12px; min-height: 0; flex: 1; align-items: stretch; }
 #history > .panel { flex: 1; min-height: 0; }
-.entries { border: 1px solid var(--line); border-radius: 10px; overflow: auto; min-height: 12rem; height: 100%; padding: 4px; margin: 0; }
+.entries { border: 1px solid var(--line); border-radius: 10px; overflow: auto; min-height: 12rem; grid-row: 1 / -1; padding: 4px; margin: 0; }
 .entries label { display: block; padding: 8px 10px; border-radius: 7px; cursor: pointer; }
 .entries label:has(:checked) { background: color-mix(in oklab, var(--brand) 18%, transparent); }
 .entries input { position: absolute; opacity: 0; pointer-events: none; }
 .entries label:has(:focus-visible) { outline: 2px solid var(--focus); }
 .entries time { display: block; font-size: 12px; color: var(--muted); }
 .entries span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.preview { border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: auto; min-height: 12rem; height: 100%; }
+.preview { border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: auto; min-height: 12rem; min-width: 0; }
+#history-player { grid-column: 2; width: 100%; min-width: 0; }
 
 textarea { width: 100%; min-height: 240px; resize: vertical; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
 #dictionary > .panel { flex: 1; min-height: 0; }
@@ -123,8 +126,8 @@ dl.usage dt { color: var(--muted); }
 dl.usage dd { margin: 0; user-select: text; }
 #settings-form { display: flex; flex-direction: column; gap: 16px; flex: 1; min-height: 0; }
 .footer {
-  position: sticky; bottom: -24px; background: var(--bg);
-  padding: 10px 0 14px; display: flex; gap: 12px; align-items: center;
+  background: var(--bg);
+  padding: 10px 0 0; display: flex; gap: 12px; align-items: center;
   margin-block-start: auto;
 }
 
@@ -166,6 +169,9 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
   nav { flex-direction: row; flex-wrap: wrap; padding: 10px; border-inline-end: 0; border-block-end: 1px solid var(--line); }
   .brand, nav .foot { display: none; }
   .cards, .history, .source-groups { grid-template-columns: 1fr; }
+  .history { grid-template-rows: minmax(12rem, 1fr) auto auto; }
+  .entries { grid-row: auto; }
+  #history-player { grid-column: 1; }
   label.field, dl.usage { grid-template-columns: 1fr; }
 }
 </style>
@@ -206,13 +212,13 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
       </div>
       <div class="panel grow">
         <div class="row"><h2 class="spacer">Latest transcript</h2><button type="button" class="action" id="copy-latest" disabled>Copy</button></div>
-        <p class="transcript" id="latest" data-empty="Your most recent dictation will appear here."></p>
+        <p class="transcript" id="latest" data-empty="Your most recent dictation will appear here."><span class="placeholder">Your most recent dictation will appear here.</span></p>
       </div>
     </div>
     <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
   </section>
 
-  <section id="transcribe" aria-labelledby="transcribe-title" hidden>
+  <section id="transcribe" aria-labelledby="transcribe-title" hidden inert>
     <header><h1 id="transcribe-title">Transcribe</h1><span class="pill" id="longform-status">Ready</span></header>
     <p class="muted">Record a meeting, podcast, or earnings call, or transcribe a recording you already have. The transcript stays on this page.</p>
     <div class="page-body">
@@ -239,26 +245,26 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
           <button type="button" class="action" id="longform-copy" disabled>Copy</button>
           <button type="button" class="action" id="longform-save" disabled>Save as text</button>
         </div>
-        <p class="transcript" id="longform-transcript" data-empty="The transcript will appear here."></p>
+        <p class="transcript" id="longform-transcript" data-empty="The transcript will appear here."><span class="placeholder">The transcript will appear here.</span></p>
         <audio id="session-player" controls hidden></audio>
       </div>
     </div>
     <p class="feedback" data-mirror role="status" aria-live="polite"></p>
   </section>
 
-  <section id="history" aria-labelledby="history-title" hidden>
+  <section id="history" aria-labelledby="history-title" hidden inert>
     <header><h1 id="history-title">History</h1></header>
     <p class="muted">Browse or copy transcripts saved on this PC.</p>
     <div class="panel">
       <div class="history">
         <fieldset class="entries" id="entries" aria-label="Saved transcripts"></fieldset>
-        <p class="preview transcript" id="history-preview" data-empty="No saved transcript selected."></p>
+        <p class="preview transcript" id="history-preview" data-empty="No saved transcript selected."><span class="placeholder">No saved transcript selected.</span></p>
         <audio id="history-player" controls hidden></audio>
       </div>
       <div class="row">
         <button type="button" class="action" id="clear" command="show-modal" commandfor="confirm-clear">Clear history</button>
         <span class="spacer"></span>
-        <button type="button" class="action" id="delete">Delete selected</button>
+        <button type="button" class="action" id="delete" command="show-modal" commandfor="confirm-delete">Delete selected</button>
         <button type="button" class="action" id="again" title="Run the stored recording through Whisper again.">Transcribe again</button>
         <button type="button" class="action" id="copy-selected">Copy selected</button>
       </div>
@@ -266,7 +272,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
     <p class="feedback" data-mirror role="status" aria-live="polite"></p>
   </section>
 
-  <section id="dictionary" aria-labelledby="dictionary-title" hidden>
+  <section id="dictionary" aria-labelledby="dictionary-title" hidden inert>
     <header><h1 id="dictionary-title">Dictionary</h1></header>
     <p class="muted">Give Whisper the names and terms you use often.</p>
     <div class="panel">
@@ -277,7 +283,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
     </div>
   </section>
 
-  <section id="settings" aria-labelledby="settings-title" hidden>
+  <section id="settings" aria-labelledby="settings-title" hidden inert>
     <header><h1 id="settings-title">Settings</h1></header>
     <p class="muted">Choose how Whisper flow captures and inserts your speech.</p>
     <form id="settings-form">
@@ -334,10 +340,31 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
   </form>
 </dialog>
 
+<dialog id="confirm-delete" aria-labelledby="confirm-delete-title">
+  <h1 id="confirm-delete-title">Delete transcript?</h1>
+  <p class="muted">Delete this saved transcript and its recording from this PC?</p>
+  <form method="dialog">
+    <button class="action" value="keep" autofocus>Keep</button>
+    <button class="action primary" value="delete">Delete</button>
+  </form>
+</dialog>
+
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const send = (message) => window.ipc.postMessage(JSON.stringify(message));
+function setTranscript(el, text) {
+  const value = text || "";
+  if (value) {
+    el.textContent = value;
+    return;
+  }
+  el.replaceChildren();
+  const hint = document.createElement("span");
+  hint.className = "placeholder";
+  hint.textContent = el.dataset.empty || "";
+  el.append(hint);
+}
 const state = {
   phase: "ready", activity: "dictation", latest: "", rows: [], selected: null, levels: [],
   longformFile: "", longformText: "", sessionId: null, sessionLabel: "", sessionClock: "00:00",
@@ -352,7 +379,15 @@ function showPage(name) {
     const current = button.dataset.page === name;
     button.toggleAttribute("aria-current", current);
     if (current) button.setAttribute("aria-current", "page");
-    $(button.dataset.page).hidden = !current;
+    const section = $(button.dataset.page);
+    section.hidden = !current;
+    // Keep other pages out of the accessibility tree and tab order while they stay in the DOM.
+    section.inert = !current;
+  }
+  const heading = $(name)?.querySelector("h1");
+  if (heading) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
   }
   if (name === "settings") send({ type: "usage" });
 }
@@ -463,10 +498,10 @@ function setPlayer(player, file) {
 function renderSources() {
   const groups = $("source-groups");
   groups.replaceChildren();
-  groups.append(sourceGroup("Input", "input", state.inputDevices, state.selectedMics, state.inputAuto, "Auto uses the clearest microphone. One you check is always recorded."));
-  groups.append(sourceGroup("Output", "output", state.outputDevices, state.selectedOutputs, state.outputAuto, "Auto uses the clearest playback device. One you check is always recorded."));
+  groups.append(sourceGroup("Input", "input", state.inputDevices, state.selectedMics, state.inputAuto));
+  groups.append(sourceGroup("Output", "output", state.outputDevices, state.selectedOutputs, state.outputAuto));
 }
-function sourceGroup(title, kind, devices, selected, auto, help) {
+function sourceGroup(title, kind, devices, selected, auto) {
   const group = document.createElement("div");
   group.className = "source-group";
   const heading = document.createElement("h3");
@@ -483,12 +518,10 @@ function sourceGroup(title, kind, devices, selected, auto, help) {
     else state.outputAuto = autoInput.checked;
     renderLongform();
   });
+  const autoLabel = kind === "input" ? "Auto input" : "Auto output";
+  autoInput.setAttribute("aria-label", autoLabel);
   autoRow.append(autoInput, document.createTextNode("Auto"));
   group.append(autoRow);
-  const note = document.createElement("p");
-  note.className = "muted";
-  note.textContent = help;
-  group.append(note);
   if (devices.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted";
@@ -553,9 +586,9 @@ function selectEntry(id) {
   state.selected = id;
   const row = state.rows.find((item) => item.id === id);
   const pending = Boolean(row && row.kind === "session" && !row.body.trim());
-  $("history-preview").textContent = !row ? "" : pending
+  setTranscript($("history-preview"), !row ? "" : pending
     ? "Not transcribed yet. Use Transcribe to run Whisper on the saved recording."
-    : row.body;
+    : row.body);
   setPlayer($("history-player"), row && row.audio);
   $("again").textContent = pending ? "Transcribe" : "Transcribe again";
   const input = document.querySelector(`#entries input[value="${id}"]`);
@@ -564,7 +597,6 @@ function selectEntry(id) {
     $(button).disabled = !row || (button === "again" && state.phase !== "ready") || (button === "copy-selected" && pending);
   }
 }
-$("delete").addEventListener("click", () => state.selected !== null && send({ type: "delete", id: state.selected }));
 $("again").addEventListener("click", () => {
   const row = state.rows.find((item) => item.id === state.selected);
   if (row) send({ type: "again", id: row.id, session: row.kind === "session" });
@@ -575,6 +607,12 @@ $("copy-selected").addEventListener("click", () => {
 });
 $("confirm-clear").addEventListener("close", (event) => {
   if (event.target.returnValue === "clear") send({ type: "clear" });
+  event.target.returnValue = "";
+});
+$("confirm-delete").addEventListener("close", (event) => {
+  if (event.target.returnValue === "delete" && state.selected !== null) {
+    send({ type: "delete", id: state.selected });
+  }
   event.target.returnValue = "";
 });
 
@@ -685,12 +723,12 @@ window.receive = (message) => {
       break;
     case "longform-result":
       state.longformText = message.text || "";
-      $("longform-transcript").textContent = state.longformText;
+      setTranscript($("longform-transcript"), state.longformText);
       renderLongform();
       break;
     case "live-text":
       state.longformText = message.text || "";
-      $("longform-transcript").textContent = state.longformText;
+      setTranscript($("longform-transcript"), state.longformText);
       $("longform-transcript").scrollTop = $("longform-transcript").scrollHeight;
       renderLongform();
       break;
@@ -700,7 +738,7 @@ window.receive = (message) => {
     case "level": drawLevel(message.value); break;
     case "latest":
       state.latest = message.text;
-      $("latest").textContent = message.text;
+      setTranscript($("latest"), message.text);
       $("copy-latest").disabled = !message.text;
       break;
     case "history": state.rows = message.rows; renderHistory(); break;
