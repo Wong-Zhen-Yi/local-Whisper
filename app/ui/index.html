@@ -28,12 +28,17 @@ html, body { height: 100%; margin: 0; }
 body {
   background: var(--bg); color: var(--text);
   font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  display: grid; grid-template-columns: 200px 1fr;
+  display: grid; grid-template-columns: 200px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
 }
 button, select, textarea, input { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-nav { background: var(--rail); border-right: 1px solid var(--line); padding: 22px 12px; display: flex; flex-direction: column; gap: 6px; }
+nav {
+  background: var(--rail); border-inline-end: 1px solid var(--line);
+  padding: 22px 12px; display: flex; flex-direction: column; gap: 6px;
+  min-height: 0; overflow: auto;
+}
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; margin: 0 4px 22px; }
 .brand svg { flex: none; }
 nav button { all: unset; padding: 9px 14px; border-radius: 8px; color: var(--muted); cursor: pointer; }
@@ -42,22 +47,29 @@ nav button[aria-current="page"] { background: color-mix(in oklab, var(--brand) 1
 nav button:focus-visible { outline: 2px solid var(--focus); }
 nav .foot { margin-top: auto; color: var(--muted); font-size: 12px; padding: 0 6px; }
 
-main { overflow: auto; padding: 24px 28px; }
+main {
+  min-width: 0; min-height: 0; overflow: auto;
+  padding: clamp(14px, 2vw, 28px) clamp(14px, 2.4vw, 36px);
+  container-type: inline-size; container-name: page;
+}
 section[hidden] { display: none; }
-section { display: flex; flex-direction: column; gap: 16px; max-width: 900px; min-height: 100%; }
-header { display: flex; align-items: center; gap: 12px; }
-h1 { font-size: 30px; font-weight: 650; margin: 0; flex: 1; }
+section {
+  display: flex; flex-direction: column; gap: 16px;
+  width: 100%; min-height: 100%;
+}
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: clamp(1.5rem, 1.2rem + 1.2cqi, 1.9rem); font-weight: 650; margin: 0; flex: 1; min-width: 8rem; }
 h2 { font-size: 17px; font-weight: 650; margin: 0; }
-.muted { color: var(--muted); margin: 0; }
+.muted { color: var(--muted); margin: 0; overflow-wrap: anywhere; }
 .pill { border: 1px solid var(--line); background: var(--studio); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
 .studio { background: var(--studio); border-radius: 18px; padding: 18px; text-align: center; gap: 6px; }
-.sources { border: 0; margin: 4px 0 0; padding: 0; text-align: left; }
+.sources { border: 0; margin: 4px 0 0; padding: 0; text-align: start; }
 .sources legend { font-weight: 650; margin-bottom: 4px; }
 .source-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .source-group { display: flex; flex-direction: column; gap: 6px; }
 .source-group h3 { margin: 0; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
-.studio h2 { font-size: 24px; }
+.studio h2 { font-size: clamp(1.2rem, 1rem + 1cqi, 1.5rem); }
 
 .wave { display: flex; justify-content: center; align-items: center; gap: 4px; height: 80px; }
 .wave i { width: 3px; border-radius: 3px; background: var(--wave); height: 6px; opacity: .55; transition: height 90ms linear; }
@@ -71,8 +83,12 @@ h2 { font-size: 17px; font-weight: 650; margin: 0; }
 .row.end { justify-content: flex-end; }
 .row.center { justify-content: center; }
 .spacer { flex: 1; }
-.cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .shortcut { font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; color: var(--brand); }
+.stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; min-height: 0; }
+.page-body { display: flex; flex-direction: column; gap: 16px; flex: 1; min-height: 0; }
+.panel.grow { flex: 1; min-height: 0; }
+.panel.grow .transcript { flex: 1; min-height: 8rem; overflow: auto; }
 
 button.action { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
 button.action:hover:not(:disabled) { border-color: var(--brand); }
@@ -84,33 +100,74 @@ button:disabled { opacity: .5; cursor: default; }
 .feedback { min-height: 20px; margin: 0; }
 .feedback.error { color: var(--error); }
 
-.history { display: grid; grid-template-columns: minmax(200px, 2fr) 3fr; gap: 12px; min-height: 280px; flex: 1; }
-.entries { border: 1px solid var(--line); border-radius: 10px; overflow: auto; max-height: 52vh; padding: 4px; margin: 0; }
+.history { display: grid; grid-template-columns: minmax(12rem, 2fr) minmax(0, 3fr); gap: 12px; min-height: 0; flex: 1; align-items: stretch; }
+#history > .panel { flex: 1; min-height: 0; }
+.entries { border: 1px solid var(--line); border-radius: 10px; overflow: auto; min-height: 12rem; height: 100%; padding: 4px; margin: 0; }
 .entries label { display: block; padding: 8px 10px; border-radius: 7px; cursor: pointer; }
 .entries label:has(:checked) { background: color-mix(in oklab, var(--brand) 18%, transparent); }
 .entries input { position: absolute; opacity: 0; pointer-events: none; }
 .entries label:has(:focus-visible) { outline: 2px solid var(--focus); }
 .entries time { display: block; font-size: 12px; color: var(--muted); }
 .entries span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.preview { border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: auto; max-height: 52vh; }
+.preview { border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: auto; min-height: 12rem; height: 100%; }
 
 textarea { width: 100%; min-height: 240px; resize: vertical; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
-label.field { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; align-items: center; }
-select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+#dictionary > .panel { flex: 1; min-height: 0; }
+#dictionary textarea { flex: 1; min-height: 12rem; resize: vertical; }
+label.field { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 2fr); gap: 12px; align-items: center; }
+select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; width: 100%; }
 label.check { display: flex; gap: 10px; align-items: flex-start; }
 label.check input { margin-top: 3px; width: 16px; height: 16px; }
-dl.usage { display: grid; grid-template-columns: 1fr 2fr; gap: 6px 12px; margin: 0; }
+dl.usage { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 2fr); gap: 6px 12px; margin: 0; }
 dl.usage dt { color: var(--muted); }
 dl.usage dd { margin: 0; user-select: text; }
-.footer { position: sticky; bottom: -24px; background: var(--bg); padding: 10px 0 14px; display: flex; gap: 12px; align-items: center; }
+#settings-form { display: flex; flex-direction: column; gap: 16px; flex: 1; min-height: 0; }
+.footer {
+  position: sticky; bottom: -24px; background: var(--bg);
+  padding: 10px 0 14px; display: flex; gap: 12px; align-items: center;
+  margin-block-start: auto;
+}
 
-dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--text); padding: 20px; max-width: 420px; }
+dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--text); padding: 20px; max-width: min(420px, calc(100% - 32px)); }
 dialog h1 { font-size: 19px; margin-bottom: 8px; }
 dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop { background: rgb(0 0 0 / .45); overflow: hidden; overscroll-behavior: contain; }
-dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }
 
-@media (max-width: 760px) { body { grid-template-columns: 1fr; } nav { flex-direction: row; flex-wrap: wrap; padding: 10px; } .brand, nav .foot { display: none; } .cards, .history, .source-groups { grid-template-columns: 1fr; } }
+/* Wide content: put the live surface beside the transcript instead of leaving a void. */
+@container page (min-width: 56rem) {
+  #dictation .page-body,
+  #transcribe .page-body {
+    display: grid;
+    grid-template-columns: minmax(18rem, 1fr) minmax(20rem, 1.2fr);
+    align-items: stretch;
+  }
+  #dictation .stack,
+  #transcribe .stack { height: 100%; }
+  #dictation .studio,
+  #transcribe .studio { flex: 1; justify-content: center; }
+  #dictation .panel.grow,
+  #transcribe .panel.grow { min-height: 100%; }
+  #settings-form {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  #settings-form .footer { grid-column: 1 / -1; }
+}
+
+@container page (max-width: 36rem) {
+  .cards, .source-groups { grid-template-columns: 1fr; }
+  label.field, dl.usage { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 760px) {
+  body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  nav { flex-direction: row; flex-wrap: wrap; padding: 10px; border-inline-end: 0; border-block-end: 1px solid var(--line); }
+  .brand, nav .foot { display: none; }
+  .cards, .history, .source-groups { grid-template-columns: 1fr; }
+  label.field, dl.usage { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
@@ -131,22 +188,26 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
   <section id="dictation" aria-labelledby="dictation-title">
     <header><h1 id="dictation-title">Dictation</h1><span class="pill" id="status">Starting up</span></header>
     <p class="muted">Use a shortcut to dictate into the app you’re writing in.</p>
-    <div class="panel studio">
-      <div class="wave" id="wave" aria-hidden="true"></div>
-      <h2 id="state-title">Ready to dictate</h2>
-      <p class="muted" id="state-details"></p>
-      <div class="row center">
-        <button type="button" class="action primary" id="record">Start dictation</button>
-        <button type="button" class="action" id="cancel" hidden>Cancel</button>
+    <div class="page-body">
+      <div class="stack">
+        <div class="panel studio">
+          <div class="wave" id="wave" aria-hidden="true"></div>
+          <h2 id="state-title">Ready to dictate</h2>
+          <p class="muted" id="state-details"></p>
+          <div class="row center">
+            <button type="button" class="action primary" id="record">Start dictation</button>
+            <button type="button" class="action" id="cancel" hidden>Cancel</button>
+          </div>
+        </div>
+        <div class="cards">
+          <div class="panel"><span>Hold to talk</span><span class="shortcut" id="hold-shortcut"></span></div>
+          <div class="panel"><span>Hands-free</span><span class="shortcut" id="toggle-shortcut"></span></div>
+        </div>
       </div>
-    </div>
-    <div class="cards">
-      <div class="panel"><span>Hold to talk</span><span class="shortcut" id="hold-shortcut"></span></div>
-      <div class="panel"><span>Hands-free</span><span class="shortcut" id="toggle-shortcut"></span></div>
-    </div>
-    <div class="panel">
-      <div class="row"><h2 class="spacer">Latest transcript</h2><button type="button" class="action" id="copy-latest" disabled>Copy</button></div>
-      <p class="transcript" id="latest" data-empty="Your most recent dictation will appear here."></p>
+      <div class="panel grow">
+        <div class="row"><h2 class="spacer">Latest transcript</h2><button type="button" class="action" id="copy-latest" disabled>Copy</button></div>
+        <p class="transcript" id="latest" data-empty="Your most recent dictation will appear here."></p>
+      </div>
     </div>
     <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
   </section>
@@ -154,29 +215,33 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
   <section id="transcribe" aria-labelledby="transcribe-title" hidden>
     <header><h1 id="transcribe-title">Transcribe</h1><span class="pill" id="longform-status">Ready</span></header>
     <p class="muted">Record a meeting, podcast, or earnings call, or transcribe a recording you already have. The transcript stays on this page.</p>
-    <div class="panel studio">
-      <div class="wave" id="session-wave" aria-hidden="true"></div>
-      <h2 id="longform-title">Record or choose a file</h2>
-      <p class="muted" id="longform-details">WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM can be transcribed after the fact.</p>
-      <fieldset class="sources" id="capture-sources">
-        <legend>Record from</legend>
-        <div class="source-groups" id="source-groups"></div>
-      </fieldset>
-      <div class="row center wrap">
-        <button type="button" class="action primary" id="session-record">Record</button>
-        <button type="button" class="action" id="longform-pick">Choose file</button>
-        <button type="button" class="action" id="longform-start" disabled>Transcribe</button>
-        <button type="button" class="action" id="longform-cancel" hidden>Discard</button>
+    <div class="page-body">
+      <div class="stack">
+        <div class="panel studio">
+          <div class="wave" id="session-wave" aria-hidden="true"></div>
+          <h2 id="longform-title">Record or choose a file</h2>
+          <p class="muted" id="longform-details">WAV, MP3, M4A, FLAC, OGG, MP4, MKV and WebM can be transcribed after the fact.</p>
+          <fieldset class="sources" id="capture-sources">
+            <legend>Record from</legend>
+            <div class="source-groups" id="source-groups"></div>
+          </fieldset>
+          <div class="row center wrap">
+            <button type="button" class="action primary" id="session-record">Record</button>
+            <button type="button" class="action" id="longform-pick">Choose file</button>
+            <button type="button" class="action" id="longform-start" disabled>Transcribe</button>
+            <button type="button" class="action" id="longform-cancel" hidden>Discard</button>
+          </div>
+        </div>
       </div>
-    </div>
-    <div class="panel">
-      <div class="row">
-        <h2 class="spacer">Transcript</h2>
-        <button type="button" class="action" id="longform-copy" disabled>Copy</button>
-        <button type="button" class="action" id="longform-save" disabled>Save as text</button>
+      <div class="panel grow">
+        <div class="row wrap">
+          <h2 class="spacer">Transcript</h2>
+          <button type="button" class="action" id="longform-copy" disabled>Copy</button>
+          <button type="button" class="action" id="longform-save" disabled>Save as text</button>
+        </div>
+        <p class="transcript" id="longform-transcript" data-empty="The transcript will appear here."></p>
+        <audio id="session-player" controls hidden></audio>
       </div>
-      <p class="transcript" id="longform-transcript" data-empty="The transcript will appear here." style="max-height:42vh;overflow:auto"></p>
-      <audio id="session-player" controls hidden></audio>
     </div>
     <p class="feedback" data-mirror role="status" aria-live="polite"></p>
   </section>
@@ -227,7 +292,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
         </label>
         <p class="muted">Whisper loads when you start dictating and leaves memory after 3 idle minutes. Dictation language is English. Base is the fastest and lightest; Small is more accurate.</p>
       </div>
-      <div class="panel" style="margin-top:16px">
+      <div class="panel">
         <h2>Resources</h2>
         <dl class="usage">
           <dt>App memory</dt><dd id="usage-memory">…</dd>
@@ -235,13 +300,13 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
         </dl>
         <p class="muted">App memory excludes this window, which is closed completely when you close it.</p>
       </div>
-      <div class="panel" style="margin-top:16px">
+      <div class="panel">
         <h2>Global shortcuts</h2>
         <label class="field">Hold to talk <select name="hold" id="hold"></select></label>
         <label class="field">Hands-free <select name="toggle" id="toggle"></select></label>
         <label class="check"><input type="checkbox" name="ctrl_windows_hold"> Also hold Ctrl + Windows to talk</label>
       </div>
-      <div class="panel" style="margin-top:16px">
+      <div class="panel">
         <h2>Transcripts</h2>
         <label class="check"><input type="checkbox" name="auto_paste"> Paste automatically into the app I started in</label>
         <label class="check"><input type="checkbox" name="remote_typing"> Type with keyboard instead of paste (Chrome Remote Desktop)</label>
