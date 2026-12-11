@@ -1,6 +1,6 @@
 //! Transcription on this PC. Whisper runs in a Python process (`local_dictation/worker.py --stdio`) that
 //! starts when a recording starts, so the model loads while the user is still speaking, and that the app
-//! stops after a few idle minutes, so the model's memory is only held around dictations.
+//! stops after the idle time the user chose, so the model's memory is only held around dictations.
 //!
 //! Protocol: each request is a frame on the worker's stdin (an 8-byte little-endian length, then one JSON
 //! header line naming the 16-bit mono WAV file in `audio`; Whisper streams the file from disk, so a long

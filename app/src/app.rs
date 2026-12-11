@@ -30,8 +30,6 @@ pub const TIMER_DELIVER: usize = 2;
 pub const TIMER_TYPE: usize = 3;
 pub const TIMER_NOTICE: usize = 5;
 pub const TIMER_IDLE: usize = 6;
-/// Whisper leaves memory after this long without a dictation. It loads again as the next one starts.
-const IDLE_MILLISECONDS: u32 = 3 * 60 * 1000;
 
 /// Work finished on another thread.
 pub enum Event {
@@ -1055,16 +1053,56 @@ impl App {
     /// Stop Whisper after a quiet spell. A transcription in progress keeps it.
     pub fn idle(&mut self) {
         self.timer_stop(TIMER_IDLE);
-        if self.phase == Phase::Ready {
-            self.unload();
+        if self.phase == Phase::Ready && !self.unload() {
+            self.restart_idle_timer();
         }
         self.send_usage();
     }
 
-    fn unload(&mut self) {
-        if let Ok(mut engine) = self.engine.try_lock() {
-            engine.unload();
+    /// Whisper leaves memory after this long without a dictation. It loads again as the next one starts.
+    fn restart_idle_timer(&self) {
+        match self.settings.unload_minutes {
+            0 => self.timer_stop(TIMER_IDLE),
+            minutes => self.timer_start(TIMER_IDLE, minutes * 60 * 1000),
         }
+    }
+
+    /// Whether Whisper is loaded and nothing is using it.
+    pub fn can_unload(&self) -> bool {
+        self.phase == Phase::Ready && self.engine.try_lock().is_ok_and(|mut engine| engine.running())
+    }
+
+    /// Unload Whisper because the user asked to, from the window or the tray.
+    pub fn unload_now(&mut self) {
+        if self.phase == Phase::Ready && self.unload() {
+            self.timer_stop(TIMER_IDLE);
+            self.set_feedback("Whisper unloaded. It loads again when you next use it.", false, false);
+        } else {
+            self.set_feedback("Whisper is busy. Try again when it finishes.", true, false);
+        }
+        self.send_usage();
+    }
+
+    /// Save a new idle time. Unlike the other settings, it may change during a dictation.
+    fn set_unload_minutes(&mut self, values: &Map<String, Value>) {
+        let unload_minutes = self.settings.merged(values).unload_minutes;
+        let updated = Settings { unload_minutes, ..self.settings.clone() };
+        if settings::save(&self.data, &updated).is_err() {
+            return self.set_feedback("The unload time could not be saved.", true, false);
+        }
+        self.settings = updated;
+        if self.phase == Phase::Ready {
+            self.restart_idle_timer();
+        }
+        self.set_feedback("Unload time saved.", false, false);
+        self.send_usage();
+    }
+
+    /// Stop Whisper's process, freeing the model's memory. False when a transcription is using it.
+    fn unload(&mut self) -> bool {
+        let Ok(mut engine) = self.engine.try_lock() else { return false };
+        engine.unload();
+        true
     }
 
     // ---- State and the window -----------------------------------------------------------------
@@ -1076,7 +1114,7 @@ impl App {
             if self.typing.is_none() {
                 self.overlay.hide();
             }
-            self.timer_start(TIMER_IDLE, IDLE_MILLISECONDS);
+            self.restart_idle_timer();
         } else {
             self.timer_start(TIMER_TICK, 33);
             self.timer_stop(TIMER_IDLE);
@@ -1203,12 +1241,18 @@ impl App {
             let memory = whisper
                 .and_then(win::process_memory)
                 .map_or(String::new(), |bytes| format!(", {}", readable_size(bytes)));
-            format!("Loaded ({}{memory}). Unloads after 3 idle minutes.", self.settings.model_name())
+            let unloads = match self.settings.unload_minutes {
+                0 => "Stays loaded until you unload it.".to_string(),
+                1 => "Unloads after 1 idle minute.".to_string(),
+                minutes => format!("Unloads after {minutes} idle minutes."),
+            };
+            format!("Loaded ({}{memory}). {unloads}", self.settings.model_name())
         } else {
             "Not loaded. Loads when you start dictating.".to_string()
         };
         let memory = win::process_memory(std::process::id()).map_or("Unavailable".into(), readable_size);
-        webui::send(&json!({"type": "usage", "engine": engine, "memory": memory}));
+        let can_unload = loaded && self.phase == Phase::Ready;
+        webui::send(&json!({"type": "usage", "engine": engine, "memory": memory, "canUnload": can_unload}));
     }
 
     fn send_shortcuts(&self) {
@@ -1349,6 +1393,12 @@ impl App {
                 }
             }
             "usage" => self.send_usage(),
+            "unload" => self.unload_now(),
+            "unload-minutes" => {
+                if let Some(values) = message.as_object() {
+                    self.set_unload_minutes(values);
+                }
+            }
             _ => {}
         }
     }
