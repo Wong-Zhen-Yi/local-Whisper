@@ -18,7 +18,7 @@ While it runs, Local Dictation reserves Mouse 4, including from the tray. Choosi
 
 - The app is a single native Rust executable of about 3 MB. Waiting in the tray, it uses about 2 MB of private memory and no CPU.
 - The window is a WebView2 page that exists only while it is open. Closing it ends its browser processes.
-- Whisper runs in a separate Python process that starts when you start dictating, so the model loads while you speak. It stays loaded for 3 minutes after your last dictation, so follow-up dictations are quick, and then it exits and frees its memory.
+- Whisper runs in a separate Python process that starts when you start dictating, so the model loads while you speak. It stays loaded for 3 minutes after your last dictation, so follow-up dictations are quick, and then it exits and frees its memory, including GPU memory. You can change that time on the **Dictation** page, or set it to 0 to keep Whisper loaded. To unload it right away, click **Unload now** there or **Unload Whisper model** in the tray menu.
 
 ## Settings
 

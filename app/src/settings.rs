@@ -13,6 +13,8 @@ pub const CTRL_WINDOWS: &str = "Ctrl + Windows";
 pub const DEFAULT_TOGGLE: &str = "Ctrl+F8";
 pub const MODELS: [(&str, &str); 2] = [("base", "Base"), ("small", "Small")];
 pub const DEVICES: [&str; 2] = ["auto", "cpu"];
+/// The longest idle time before Whisper is unloaded: one day.
+pub const MAX_UNLOAD_MINUTES: u32 = 24 * 60;
 const FILE: &str = "settings.json";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -32,6 +34,8 @@ pub struct Settings {
     pub vocabulary: String,
     pub noise_reduction: bool,
     pub auto_gain: bool,
+    /// Idle minutes before Whisper leaves memory. Zero keeps it loaded until it is unloaded by hand.
+    pub unload_minutes: u32,
 }
 
 impl Default for Settings {
@@ -52,6 +56,7 @@ impl Default for Settings {
             vocabulary: String::new(),
             noise_reduction: true,
             auto_gain: true,
+            unload_minutes: 3,
         }
     }
 }
@@ -85,6 +90,11 @@ impl Settings {
         flag("show_indicator", &mut result.show_indicator);
         flag("noise_reduction", &mut result.noise_reduction);
         flag("auto_gain", &mut result.auto_gain);
+        if let Some(minutes) = values.get("unload_minutes").and_then(Value::as_u64)
+            && minutes <= u64::from(MAX_UNLOAD_MINUTES)
+        {
+            result.unload_minutes = minutes as u32;
+        }
 
         if !MODELS.iter().any(|(key, _)| *key == result.model) {
             result.model = "small".into();

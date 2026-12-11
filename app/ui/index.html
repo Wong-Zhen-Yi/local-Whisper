@@ -118,7 +118,7 @@ textarea { width: 100%; min-height: 240px; resize: vertical; background: var(--b
 #dictionary > .panel { flex: 1; min-height: 0; }
 #dictionary textarea { flex: 1; min-height: 12rem; resize: vertical; }
 label.field { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 2fr); gap: 12px; align-items: center; }
-select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; width: 100%; }
+select, input[type="number"] { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; width: 100%; }
 label.check { display: flex; gap: 10px; align-items: flex-start; }
 label.check input { margin-top: 3px; width: 16px; height: 16px; }
 dl.usage { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 2fr); gap: 6px 12px; margin: 0; }
@@ -209,6 +209,12 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
           <div class="panel"><span>Hold to talk</span><span class="shortcut" id="hold-shortcut"></span></div>
           <div class="panel"><span>Hands-free</span><span class="shortcut" id="toggle-shortcut"></span></div>
         </div>
+        <div class="panel">
+          <div class="row"><h2 class="spacer">Whisper model</h2><button type="button" class="action" id="unload" disabled>Unload now</button></div>
+          <p class="muted" id="model-status">…</p>
+          <label class="field">Unload after (idle minutes) <input type="number" id="unload-minutes" min="0" max="1440" step="1" required aria-describedby="unload-help"></label>
+          <p class="muted" id="unload-help">Unloading frees GPU and system memory. Enter 0 to keep it loaded.</p>
+        </div>
       </div>
       <div class="panel grow">
         <div class="row"><h2 class="spacer">Latest transcript</h2><button type="button" class="action" id="copy-latest" disabled>Copy</button></div>
@@ -296,7 +302,7 @@ dialog form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
         <label class="field">Processing device
           <select name="device"><option value="auto">Automatic (NVIDIA if available)</option><option value="cpu">CPU</option></select>
         </label>
-        <p class="muted">Whisper loads when you start dictating and leaves memory after 3 idle minutes. Dictation language is English. Base is the fastest and lightest; Small is more accurate.</p>
+        <p class="muted">Whisper loads when you start dictating. Dictation language is English. Base is the fastest and lightest; Small is more accurate.</p>
       </div>
       <div class="panel">
         <h2>Resources</h2>
@@ -389,7 +395,7 @@ function showPage(name) {
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
   }
-  if (name === "settings") send({ type: "usage" });
+  if (name === "settings" || name === "dictation") send({ type: "usage" });
 }
 for (const button of pages) button.addEventListener("click", () => showPage(button.dataset.page));
 
@@ -429,6 +435,10 @@ drawIdle(sessionWave);
 $("record").addEventListener("click", () => send({ type: "record" }));
 $("cancel").addEventListener("click", () => send({ type: "cancel" }));
 $("copy-latest").addEventListener("click", () => send({ type: "copy", text: state.latest }));
+$("unload").addEventListener("click", () => send({ type: "unload" }));
+$("unload-minutes").addEventListener("change", (event) => {
+  if (event.target.reportValidity()) send({ type: "unload-minutes", unload_minutes: event.target.valueAsNumber });
+});
 
 // Long-form recording and file transcription. Separate from dictation: nothing is pasted into another app.
 function renderLongform() {
@@ -655,6 +665,7 @@ window.receive = (message) => {
         else if (element.tagName !== "SELECT" || element.options.length === 0) element.value = settings[element.name];
       }
       form.elements.device.value = settings.device;
+      $("unload-minutes").value = settings.unload_minutes;
       $("vocabulary").value = settings.vocabulary;
       state.retention = message.retention;
       const sources = message.sources || {};
@@ -755,6 +766,8 @@ window.receive = (message) => {
     case "usage":
       $("usage-memory").textContent = message.memory;
       $("usage-engine").textContent = message.engine;
+      $("model-status").textContent = message.engine;
+      $("unload").disabled = !message.canUnload;
       break;
   }
 };

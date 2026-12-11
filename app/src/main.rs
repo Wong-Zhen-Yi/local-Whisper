@@ -49,6 +49,7 @@ const WM_SHOW: u32 = WM_APP + 3;
 const WM_QUIT_REQUEST: u32 = WM_APP + 4;
 const MENU_OPEN: usize = 1;
 const MENU_COPY: usize = 2;
+const MENU_UNLOAD: usize = 4;
 const MENU_QUIT: usize = 3;
 
 /// What runs after a message handler has released the app, because it may pump messages itself
@@ -413,12 +414,15 @@ fn remove_tray(window: HWND) {
 
 fn tray_menu(window: HWND) {
     let has_latest = with_app(|app| !app.latest().is_empty()).unwrap_or(false);
-    let (open, copy, quit) = (wide("Open Whisper flow"), wide("Copy latest transcript"), wide("Quit"));
+    let can_unload = with_app(|app| app.can_unload()).unwrap_or(false);
+    let (open, copy, unload, quit) =
+        (wide("Open Whisper flow"), wide("Copy latest transcript"), wide("Unload Whisper model"), wide("Quit"));
     // SAFETY: the menu is created, shown and destroyed here; strings outlive the calls.
     let choice = unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
         AppendMenuW(menu, MF_STRING | if has_latest { 0 } else { MF_GRAYED }, MENU_COPY, copy.as_ptr());
+        AppendMenuW(menu, MF_STRING | if can_unload { 0 } else { MF_GRAYED }, MENU_UNLOAD, unload.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
         let point: POINT = win::cursor();
@@ -436,6 +440,9 @@ fn tray_menu(window: HWND) {
             if let Some(text) = with_app(|app| app.latest().to_string()) {
                 win::set_clipboard(window, &text);
             }
+        }
+        MENU_UNLOAD => {
+            dispatch(App::unload_now);
         }
         MENU_QUIT => {
             dispatch(App::request_quit);
